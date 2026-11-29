@@ -1,0 +1,42 @@
+# agy stow package: Antigravity CLI hooks
+
+Stows global hooks into `~/.gemini/config/` (`hooks.json` and `hooks/q-quit.sh`).
+Unlike Claude Code, `agy` keeps hooks in a dedicated `hooks.json` separate from
+`~/.gemini/antigravity-cli/settings.json`, so no registration script is needed:
+
+```sh
+cd ~/dotfiles-public && stow --no-folding -t ~ agy
+```
+
+## Files
+
+- `.gemini/config/hooks.json`: registers `q-quit` (`PreInvocation`) and `agent-inbox` (`SessionStart`, `PreInvocation`, `Stop`).
+- `.gemini/config/hooks/q-quit.sh`: `PreInvocation` hook. A bare `q` prompt quits
+  `agy` **and closes the terminal behind it** (matching `~/.claude/hooks/q-quit.sh`).
+- `.gemini/config/hooks/agent-inbox.sh`: registers interactive `agy` sessions (`pid`, `conversationId`, `cwd`) for zero-keystroke DMs (`~/dev/ai-tooling`) and drains any queued mailbox DMs on `PreInvocation`/`Stop`.
+- `test/q-quit-test.sh`: end-to-end tests (not stowed; see `.stow-local-ignore`).
+
+## How q-quit works
+
+1. Read `lastUserInput` from stdin JSON; anything other than a bare `q` → print
+   `{}` and exit 0.
+2. Walk up `/proc` to the nearest `agy` process (matching `agy`, `agy.<ts>.old`,
+   or ` (deleted)` suffixes in case `agy` self-updated mid-session). If none is
+   found (e.g. Antigravity IDE/App), print `{}` and exit 0.
+3. For interactive sessions (not `-p`/`--print`/`--prompt`/`acp`), start a
+   double-forked (`setsid -f`) closer, then `SIGTERM` `agy` (~0.25s clean exit).
+   The fallback `{"terminationBehavior":"terminate"}` after `sleep 2` prevents
+   `q` from reaching the model if `SIGTERM` ever didn't land.
+4. The closer matches `claude/.claude/hooks/q-quit.sh`:
+   - in tmux, last pane: `tmux detach-client -s <session> -E 'exit 42'`
+     immediately, wait for `agy` to exit, then `tmux kill-session`.
+   - in tmux, other panes left: wait for `agy`, then `tmux kill-pane`.
+   - no tmux: wait for `agy` (~0.25s), then `SIGHUP` the session-leader shell.
+
+## Testing
+
+**Never pipe `{"lastUserInput":"q"}` into `q-quit.sh` from inside an `agy`
+session.** It walks up `/proc` and kills that session.
+
+Use `test/q-quit-test.sh` instead. It runs a throwaway `agy` in its own private
+tmux server and in its own pty, types `q`, and verifies the exit behavior.
