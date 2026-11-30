@@ -20,30 +20,46 @@ import datetime, json, os, socket, sys
 
 FILE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "claude-priority.json")
 FMT = "%Y-%m-%d %H:%M"
-SETTINGS = os.path.expanduser("~/.claude/settings.json")
-STATUSLINE = {"type": "command", "command": "python3 -I ~/.claude/priority.py line"}
+TARGETS = [
+    (
+        os.path.expanduser("~/.claude/settings.json"),
+        {"type": "command", "command": "python3 -I ~/.claude/priority.py line"},
+    ),
+    (
+        os.path.expanduser("~/.gemini/antigravity-cli/settings.json"),
+        {"type": "command", "command": "python3 -I ~/.claude/priority.py line", "stack_with_default": True},
+    ),
+]
 
 
-def bar(on):
-    """Add or remove the statusLine entry in settings.json. Leaves someone else's status line alone."""
+def _update_bar(settings, statusline, on):
+    """Add or remove the statusLine entry in one settings.json. Leaves someone else's status line alone."""
     try:
-        with open(SETTINGS, encoding="utf-8") as f:
+        if not os.path.exists(settings):
+            return
+        with open(settings, encoding="utf-8") as f:
             d = json.load(f)
         have = d.get("statusLine")
         if on and have is None:
-            d["statusLine"] = STATUSLINE
-        elif not on and have == STATUSLINE:
+            d["statusLine"] = statusline
+        elif not on and have == statusline:
             del d["statusLine"]
         else:
             return
-        tmp = SETTINGS + ".priority-tmp"
+        tmp = settings + ".priority-tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f, indent=2, ensure_ascii=False)
             f.write("\n")
-        os.chmod(tmp, os.stat(SETTINGS).st_mode & 0o777)
-        os.replace(tmp, SETTINGS)
+        os.chmod(tmp, os.stat(settings).st_mode & 0o777)
+        os.replace(tmp, settings)
     except (OSError, ValueError):
         pass
+
+
+def bar(on):
+    """Add or remove the statusLine entry in Claude Code and agy settings.json."""
+    for settings, statusline in TARGETS:
+        _update_bar(settings, statusline, on)
 
 
 def load():
@@ -111,6 +127,9 @@ def main(argv):
             pass
         bar(False)
         print("priority cleared")
+        return 0
+    if cmd == "sync":
+        bar(bool(current()))
         return 0
     if cmd == "show":
         p = load()
