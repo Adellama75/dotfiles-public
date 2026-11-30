@@ -10,7 +10,7 @@ cd ~/dotfiles-public && stow --no-folding -t ~ agy
 
 ## Files
 
-- `.gemini/config/hooks.json`: registers `q-quit` (`PreInvocation`) and `agent-inbox` (`SessionStart`, `PreInvocation`, `Stop`).
+- `.gemini/config/hooks.json`: registers `q-quit` (`PreInvocation`) and `agent-inbox` (`PreInvocation`, `Stop`).
 - `.gemini/config/hooks/q-quit.sh`: `PreInvocation` hook. A bare `q` prompt quits
   `agy` **and closes the terminal behind it** (matching `~/.claude/hooks/q-quit.sh`).
 - `.gemini/config/hooks/agent-inbox.sh`: registers interactive `agy` sessions (`pid`, `conversationId`, `cwd`) for zero-keystroke DMs (`~/dev/ai-tooling`) and drains any queued mailbox DMs on `PreInvocation`/`Stop`.
@@ -31,7 +31,7 @@ cd ~/dotfiles-public && stow --no-folding -t ~ agy
    - in tmux, last pane: `tmux detach-client -s <session> -E 'exit 42'`
      immediately, wait for `agy` to exit, then `tmux kill-session`.
    - in tmux, other panes left: wait for `agy`, then `tmux kill-pane`.
-   - no tmux: wait for `agy` (~0.25s), then `SIGHUP` the session-leader shell.
+   - no tmux: after 0.05s (`agy` exits its TUI ~1–2 ms after `SIGTERM` and catches `SIGHUP`), `SIGHUP` the session-leader shell so kitty closes immediately while `agy` finishes LS/MCP teardown in the background.
 
 ## Testing
 

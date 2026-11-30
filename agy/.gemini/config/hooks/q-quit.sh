@@ -13,9 +13,12 @@
 #                           (cumin-shell on lavender closes the kitty window on
 #                           42), then kill the session once agy has exited.
 #   in tmux, other panes -> after agy exits, kill just this pane
-#   no tmux              -> wait for agy to exit (~0.25s, clean TUI/SQLite
-#                           shutdown), then SIGHUP the terminal's session-leader
-#                           shell (kitty window / Termux session closes).
+#   no tmux              -> SIGHUP the terminal's session-leader shell after
+#                           0.05s (kitty window / Termux session closes right
+#                           away with close_on_child_death yes). agy exits its
+#                           TUI ~1-2ms after SIGTERM and catches SIGHUP while
+#                           finishing its LS/SQLite/MCP teardown (~0.25s) in
+#                           the background.
 
 prompt=$(jq -r '.lastUserInput // empty' 2>/dev/null)
 [[ ${prompt//[[:space:]]/} == q ]] || { printf '{}\n'; exit 0; }
@@ -78,7 +81,7 @@ if (( interactive )); then
           tmux kill-pane -t "$pane"
         fi
       elif [ -n "$leader" ]; then
-        wait_agy
+        sleep 0.05   # let SIGTERM land and agy tear down its TUI (~1-2ms); agy catches SIGHUP and finishes LS/MCP shutdown in background
         kill -HUP "$leader"
       fi
     ' _ "$pid" "$leader" "${TMUX_PANE:-}" 3>&1 </dev/null >/dev/null 2>&1

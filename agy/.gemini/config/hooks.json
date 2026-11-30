@@ -9,13 +9,6 @@
     ]
   },
   "agent-inbox": {
-    "SessionStart": [
-      {
-        "type": "command",
-        "command": "bash ~/.gemini/config/hooks/agent-inbox.sh",
-        "timeout": 5
-      }
-    ],
     "PreInvocation": [
       {
         "type": "command",
