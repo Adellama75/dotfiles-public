@@ -26,6 +26,72 @@ function cc {
   claude --dangerously-skip-permissions "$@"   # bare `q` quits via ~/.claude/hooks/q-quit.sh
 }
 alias cx='codex --dangerously-bypass-approvals-and-sandbox'
+
+# agy rejects bare positional prompts (reserving positionals for subcommands),
+# so wrap it to default non-subcommand positional args to -i (interactive mode).
+# Aliases expanding to `agy ...` inherit this automatically.
+unalias agy 2>/dev/null
+function agy {
+  emulate -L zsh
+  local -a flags=()
+  local arg flag has_prompt=0 end_flags=0 i=1
+  while (( i <= $# )); do
+    arg="${argv[$i]}"
+    if [[ "$arg" == "--" ]]; then
+      end_flags=1
+      (( i++ ))
+      break
+    fi
+    [[ "$arg" != -* || "$arg" == "-" ]] && break
+
+    # Go's flag package treats -foo and --foo identically; strip 1-2 leading dashes.
+    flag="${arg#-}"
+    flag="${flag#-}"
+
+    case "$flag" in
+      p=*|print=*|prompt=*|i=*|prompt-interactive=*)
+        has_prompt=1
+        flags+=("$arg")
+        (( i++ ))
+        ;;
+      p|print|prompt|i|prompt-interactive)
+        has_prompt=1
+        flags+=("$arg")
+        (( i++ ))
+        (( i <= $# )) && { flags+=("${argv[$i]}"); (( i++ )); }
+        ;;
+      add-dir|agent|conversation|r|resume|effort|input-format|json-schema|\
+      log-file|mode|model|output-format|print-timeout|project|settings|v)
+        flags+=("$arg")
+        (( i++ ))
+        (( i <= $# )) && { flags+=("${argv[$i]}"); (( i++ )); }
+        ;;
+      *)
+        flags+=("$arg")
+        (( i++ ))
+        ;;
+    esac
+  done
+
+  if (( has_prompt || i > $# )); then
+    command agy "$@"
+    return $?
+  fi
+
+  if (( ! end_flags )); then
+    case "${argv[$i]}" in
+      acp|agent|agents|changelog|conversations|help|install|mcp|\
+      mic-serve|models|plugin|plugins|remote-control|update)
+        command agy "$@"
+        return $?
+        ;;
+    esac
+  fi
+
+  local prompt="${(j: :)argv[$i,-1]}"
+  command agy "${flags[@]}" -i "$prompt"
+}
+
 alias gc='agy --dangerously-skip-permissions'
 
 # --- let unmatched globs (e.g. "file?") pass through literally instead of erroring,
