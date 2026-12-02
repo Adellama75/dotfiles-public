@@ -1,0 +1,95 @@
+#!/bin/bash
+# claude-chrome: show or hide Claude's own Chrome (the claude-in-chrome profile) on Ada's screen.
+# That Chrome runs hidden on lavender in xpra display :99 (chrome-sandbox-claude.service, DevTools on
+# 127.0.0.1:9333). "show" attaches an xpra client to lavender's screen (:0); "hide" disconnects it.
+# Chrome keeps running either way, and closing the window only hides it (--window-close=disconnect).
+#
+#   claude-chrome show [match]   put the window on screen (raise it if already there); with <match>,
+#                                first bring the tab whose URL or title contains it (or whose DevTools
+#                                id it is) to the front
+#   claude-chrome hide           take it off screen
+#   claude-chrome toggle [match] show if hidden, hide if shown
+#   claude-chrome status         shown/hidden and the open tabs
+#   claude-chrome tabs           open tabs: DevTools id, title, URL
+#
+# Anywhere but lavender (e.g. cumin) it runs itself on lavender over ssh.
+#
+# Speed: an attach takes about 1.6 s (2.1 s with xpra's defaults): the options below skip the splash
+# screen, audio, tray, printing, webcam, file transfer and OpenGL probing, none of which a local
+# browser window needs. The script returns as soon as the window is mapped instead of sleeping.
+
+set -u
+case "$(hostname)" in
+    [Ll]avender) ;;
+    *) exec /usr/bin/ssh -o BatchMode=yes lavender ".local/bin/claude-chrome $(printf '%q ' "$@")" ;;
+esac
+
+DEVTOOLS=http://127.0.0.1:9333
+CLIENT='^/usr/bin/xpra attach :99'   # anchored: an unanchored pattern also matches shells that mention it
+export DISPLAY=${CLAUDE_CHROME_DISPLAY:-:0}   # override only for testing on a spare X display
+
+client_pid() { pgrep -f "$CLIENT" | head -1; }
+
+tabs() {
+    curl -s --max-time 2 "$DEVTOOLS/json/list" | python3 -I -c '
+import json, sys
+for t in json.load(sys.stdin):
+    if t["type"] == "page" or (t["type"] == "other" and t["url"].startswith("http")):
+        print(t["id"], "|", t["title"][:60], "|", t["url"][:100])'
+}
+
+front_tab() {   # bring the first tab matching $1 (id, URL or title substring) to the front
+    local id
+    id=$(curl -s --max-time 2 "$DEVTOOLS/json/list" | python3 -I -c '
+import json, sys
+m = sys.argv[1].lower()
+for t in json.load(sys.stdin):
+    if (t["type"] == "page" or (t["type"] == "other" and t["url"].startswith("http"))) and (t["id"].lower() == m or m in t["url"].lower() or m in t["title"].lower()):
+        print(t["id"]); break' "$1")
+    if [ -z "$id" ]; then echo "no tab matches '$1'" >&2; return 1; fi
+    curl -s --max-time 2 "$DEVTOOLS/json/activate/$id" >/dev/null
+}
+
+# xpra forwards Chrome's own window properties, so the windows carry Chrome's WM_CLASS, whose instance
+# names this profile ("google-chrome (/home/ada/.config/chrome-claude)"); Ada's own Chrome doesn't match.
+windows() { xdotool search --onlyvisible --classname 'chrome-claude' 2>/dev/null; }
+
+raise() {
+    local w
+    for w in $(windows); do xdotool windowactivate "$w" 2>/dev/null; done
+}
+
+show() {
+    [ $# -gt 0 ] && [ -n "$1" ] && front_tab "$1"
+    local pid; pid=$(client_pid)
+    if [ -n "$pid" ]; then raise; echo "shown (was already on screen)"; return; fi
+    setsid xpra attach :99 \
+        --splash=no --notifications=no --tray=no --system-tray=no \
+        --audio=no --speaker=off --microphone=off --pulseaudio=no --gstreamer=no --webcam=no \
+        --printing=no --file-transfer=no --open-files=no --open-url=no --start-new-commands=no \
+        --mdns=no --bell=no --remote-logging=no --opengl=no --window-close=disconnect \
+        >"${XDG_RUNTIME_DIR:-/tmp}/claude-chrome.log" 2>&1 < /dev/null &
+    local i
+    for i in $(seq 1 100); do   # up to 10 s
+        if [ -n "$(windows)" ]; then raise; echo "shown"; return; fi
+        sleep 0.1
+    done
+    echo "attach started but no window after 10 s; see ${XDG_RUNTIME_DIR:-/tmp}/claude-chrome.log" >&2
+    return 1
+}
+
+hide() {
+    pkill -TERM -f "$CLIENT" || { echo "already hidden"; return; }
+    local i   # wait for the client to exit, so a show straight after starts a fresh one
+    for i in $(seq 1 30); do [ -z "$(client_pid)" ] && break; sleep 0.1; done
+    echo "hidden"
+}
+
+case "${1:-}" in
+    show)   shift; show "${1:-}" ;;
+    hide)   hide ;;
+    toggle) shift; if [ -n "$(client_pid)" ]; then hide; else show "${1:-}"; fi ;;
+    status) if [ -n "$(client_pid)" ]; then echo "shown"; else echo "hidden"; fi; tabs ;;
+    tabs)   tabs ;;
+    *)      sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
