@@ -1,0 +1,252 @@
+#!/bin/bash
+# clamshell (alias: cs): toggle Lavender's "Stay Awake" inhibitor.
+# Drives the transient systemd user unit `nosleep.service` — the exact unit
+# watched by the GNOME Quick Settings "Stay Awake" toggle (nosleep@ilyasturki.com),
+# so the top-bar coffee-cup indicator, Quick Settings toggle, and CLI always agree.
+#
+#   clamshell | cs               toggle Stay Awake on/off
+#   clamshell on [duration]      turn on indefinitely, or for <duration> (e.g. 30m, 1h, 1h30m)
+#   clamshell off                turn off
+#   clamshell <duration>         turn on (or reset timer) for <duration>
+#   clamshell status             show current state (and deadline if timed)
+#
+# Anywhere other than lavender (e.g. cumin), forwards to lavender over ssh.
+
+set -euo pipefail
+
+case "$(hostname)" in
+    [Ll]avender) ;;
+    *)
+        if [ $# -gt 0 ]; then
+            exec /usr/bin/ssh -o BatchMode=yes lavender ".local/bin/clamshell $(printf '%q ' "$@")"
+        else
+            exec /usr/bin/ssh -o BatchMode=yes lavender ".local/bin/clamshell"
+        fi
+        ;;
+esac
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+
+UNIT="nosleep.service"
+DESC="Hold sleep/lid-switch inhibitor (nosleep)"
+
+usage() {
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+is_active() {
+    local state
+    state=$(systemctl --user show -p ActiveState --value "$UNIT" 2>/dev/null || true)
+    [[ "$state" == active || "$state" == activating ]]
+}
+
+# Return the trailing sleep operand of the running unit ("infinity" or whole seconds), or empty.
+current_sleep_arg() {
+    local exec_start
+    exec_start=$(systemctl --user show -p ExecStart --value "$UNIT" 2>/dev/null || true)
+    if [[ "$exec_start" =~ argv\[\]=([^;]+)\; ]]; then
+        local argv="${BASH_REMATCH[1]}"
+        argv="${argv%"${argv##*[![:space:]]}"}"
+        printf '%s\n' "${argv##* }"
+    fi
+}
+
+# Parse durations like 30m, 1h, 90s, 1h30m, 2h15m30s, or bare integer seconds.
+# Prints whole seconds (> 0) or returns 1.
+parse_duration() {
+    local raw="$1"
+    if [[ "$raw" =~ ^[0-9]+$ ]]; then
+        local val=$(( 10#$raw ))
+        (( val > 0 )) || return 1
+        printf '%d\n' "$val"
+        return 0
+    fi
+    if [[ ! "$raw" =~ ^([0-9]+[hmsHMS])+$ ]]; then
+        return 1
+    fi
+    local rest="$raw" total=0 num unit
+    while [[ -n "$rest" ]]; do
+        if [[ "$rest" =~ ^([0-9]+)([hmsHMS])(.*)$ ]]; then
+            num="${BASH_REMATCH[1]}"
+            unit="${BASH_REMATCH[2]}"
+            rest="${BASH_REMATCH[3]}"
+            case "$unit" in
+                h|H) total=$(( total + 10#$num * 3600 )) ;;
+                m|M) total=$(( total + 10#$num * 60 )) ;;
+                s|S) total=$(( total + 10#$num )) ;;
+            esac
+        else
+            return 1
+        fi
+    done
+    (( total > 0 )) || return 1
+    printf '%d\n' "$total"
+}
+
+format_remaining() {
+    local secs="$1"
+    if (( secs < 60 )); then
+        printf '%ds' "$secs"
+    elif (( secs < 3600 )); then
+        printf '%dm' $(( (secs + 30) / 60 ))
+    else
+        local h=$(( secs / 3600 ))
+        local m=$(( (secs % 3600 + 30) / 60 ))
+        if (( m == 60 )); then h=$(( h + 1 )); m=0; fi
+        if (( m > 0 )); then printf '%dh%dm' "$h" "$m"; else printf '%dh' "$h"; fi
+    fi
+}
+
+stop_unit() {
+    systemctl --user stop "$UNIT" 2>/dev/null || true
+    systemctl --user reset-failed "$UNIT" 2>/dev/null || true
+    # Wait briefly for transient unit GC so an immediate restart doesn't hit UnitExists
+    local i state
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        state=$(systemctl --user show -p LoadState --value "$UNIT" 2>/dev/null || true)
+        [[ "$state" == "not-found" || -z "$state" ]] && break
+        sleep 0.05
+    done
+}
+
+start_unit() {
+    local secs="${1:-infinity}"
+    systemctl --user reset-failed "$UNIT" 2>/dev/null || true
+    local err i
+    for i in 1 2 3 4 5; do
+        if err=$(systemd-run --user --quiet \
+            --unit="$UNIT" \
+            --collect \
+            --description="$DESC" \
+            -- \
+            /usr/bin/systemd-inhibit \
+                --what=sleep:handle-lid-switch \
+                --mode=block \
+                --who=nosleep \
+                --why='user asked the machine to stay awake' \
+                /usr/bin/sleep "$secs" 2>&1); then
+            return 0
+        fi
+        if [[ "$err" == *UnitExists* || "$err" == *"already exists"* ]]; then
+            sleep 0.1
+            continue
+        fi
+        printf '%s\n' "$err" >&2
+        return 1
+    done
+    printf '%s\n' "$err" >&2
+    return 1
+}
+
+turn_on() {
+    local dur="${1:-}"
+    if [[ -n "$dur" ]]; then
+        local secs
+        if ! secs=$(parse_duration "$dur"); then
+            echo "clamshell: invalid duration '$dur' (expected e.g. 30m, 1h, 1h30m, 90s)" >&2
+            return 2
+        fi
+        if is_active; then
+            stop_unit
+        fi
+        start_unit "$secs"
+        local until_str
+        until_str=$(date -d "+${secs} seconds" +%H:%M)
+        echo "Stay Awake: on for $dur (until $until_str; lid close and suspend blocked)"
+    else
+        if is_active; then
+            local arg
+            arg=$(current_sleep_arg)
+            if [[ "$arg" == "infinity" || -z "$arg" ]]; then
+                echo "Stay Awake: already on (lid close and suspend blocked)"
+                return 0
+            fi
+            stop_unit
+        fi
+        start_unit infinity
+        echo "Stay Awake: on (lid close and suspend blocked)"
+    fi
+}
+
+turn_off() {
+    if is_active; then
+        stop_unit
+        echo "Stay Awake: off (lid close will suspend again)"
+    else
+        echo "Stay Awake: already off"
+    fi
+}
+
+show_status() {
+    if ! is_active; then
+        echo "Stay Awake: off"
+        return 0
+    fi
+    local arg
+    arg=$(current_sleep_arg)
+    if [[ "$arg" =~ ^[0-9]+$ ]]; then
+        local start_ts start_epoch now deadline rem until_str
+        start_ts=$(systemctl --user show --timestamp=unix -p ExecMainStartTimestamp --value "$UNIT" 2>/dev/null || true)
+        start_epoch="${start_ts#@}"
+        if [[ "$start_epoch" =~ ^[0-9]+$ ]]; then
+            now=$(date +%s)
+            deadline=$(( start_epoch + arg ))
+            rem=$(( deadline - now ))
+            (( rem < 0 )) && rem=0
+            until_str=$(date -d "@$deadline" +%H:%M)
+            echo "Stay Awake: on (until $until_str, $(format_remaining "$rem") left)"
+            return 0
+        fi
+    fi
+    echo "Stay Awake: on (until turned off)"
+}
+
+case "${1:-}" in
+    ""|toggle)
+        if [ $# -gt 1 ]; then
+            usage >&2
+            exit 2
+        fi
+        if is_active; then
+            stop_unit
+            echo "Stay Awake: off (lid close will suspend again)"
+        else
+            start_unit infinity
+            echo "Stay Awake: on (lid close and suspend blocked)"
+        fi
+        ;;
+    on)
+        if [ $# -gt 2 ]; then
+            usage >&2
+            exit 2
+        fi
+        turn_on "${2:-}"
+        ;;
+    off)
+        if [ $# -gt 1 ]; then
+            usage >&2
+            exit 2
+        fi
+        turn_off
+        ;;
+    status)
+        if [ $# -gt 1 ]; then
+            usage >&2
+            exit 2
+        fi
+        show_status
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        if [ $# -eq 1 ] && parse_duration "$1" >/dev/null; then
+            turn_on "$1"
+        else
+            echo "clamshell: unknown argument '$*'" >&2
+            usage >&2
+            exit 2
+        fi
+        ;;
+esac
