@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+"""Send text and USB HID key chords to a JetKVM (/dev/hidg0) over SSH.
+
+Examples:
+  kvm-type --status                       # check SSH reachability + USB gadget state
+  kvm-type "hello world"                  # type text
+  kvm-type -n "ls -la"                    # type text + Enter
+  echo "multi-line" | kvm-type            # read text from stdin
+  kvm-type -k cmd+a -k backspace          # send key chords
+  kvm-type -k ctrl+c -k f12               # control & function keys
+  kvm-type --layout uk-mac 'test £#@"~\\' # UK Mac layout
+  kvm-type --seq text:hi key:enter sleep:200 key:cmd+a
+  kvm-type --release                      # release all keys
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import socket
+import subprocess
+import sys
+
+LCTRL = 0x01
+LSHIFT = 0x02
+LALT = 0x04
+LMETA = 0x08
+RCTRL = 0x10
+RSHIFT = 0x20
+RALT = 0x40
+RMETA = 0x80
+
+MODIFIERS: dict[str, int] = {
+    "ctrl": LCTRL,
+    "control": LCTRL,
+    "lctrl": LCTRL,
+    "controlleft": LCTRL,
+    "shift": LSHIFT,
+    "lshift": LSHIFT,
+    "shiftleft": LSHIFT,
+    "alt": LALT,
+    "lalt": LALT,
+    "altleft": LALT,
+    "opt": LALT,
+    "option": LALT,
+    "lopt": LALT,
+    "optionleft": LALT,
+    "cmd": LMETA,
+    "command": LMETA,
+    "meta": LMETA,
+    "super": LMETA,
+    "win": LMETA,
+    "gui": LMETA,
+    "lcmd": LMETA,
+    "lmeta": LMETA,
+    "lsuper": LMETA,
+    "lwin": LMETA,
+    "lgui": LMETA,
+    "metaleft": LMETA,
+    "rctrl": RCTRL,
+    "controlright": RCTRL,
+    "rshift": RSHIFT,
+    "shiftright": RSHIFT,
+    "ralt": RALT,
+    "altgr": RALT,
+    "altright": RALT,
+    "ropt": RALT,
+    "roption": RALT,
+    "rcmd": RMETA,
+    "rmeta": RMETA,
+    "rsuper": RMETA,
+    "rwin": RMETA,
+    "rgui": RMETA,
+    "metaright": RMETA,
+}
+
+
+def _build_keys() -> dict[str, int]:
+    keys: dict[str, int] = {
+        "enter": 0x28,
+        "return": 0x28,
+        "ret": 0x28,
+        "esc": 0x29,
+        "escape": 0x29,
+        "backspace": 0x2A,
+        "bs": 0x2A,
+        "bksp": 0x2A,
+        "tab": 0x2B,
+        "space": 0x2C,
+        "spc": 0x2C,
+        "minus": 0x2D,
+        "-": 0x2D,
+        "equal": 0x2E,
+        "equals": 0x2E,
+        "=": 0x2E,
+        "lbracket": 0x2F,
+        "bracketleft": 0x2F,
+        "[": 0x2F,
+        "rbracket": 0x30,
+        "bracketright": 0x30,
+        "]": 0x30,
+        "backslash": 0x31,
+        "\\": 0x31,
+        "nonushash": 0x32,
+        "isohash": 0x32,
+        "semicolon": 0x33,
+        ";": 0x33,
+        "quote": 0x34,
+        "apostrophe": 0x34,
+        "'": 0x34,
+        "grave": 0x35,
+        "backquote": 0x35,
+        "`": 0x35,
+        "comma": 0x36,
+        ",": 0x36,
+        "period": 0x37,
+        "dot": 0x37,
+        ".": 0x37,
+        "slash": 0x38,
+        "/": 0x38,
+        "capslock": 0x39,
+        "caps": 0x39,
+        "printscreen": 0x46,
+        "prtsc": 0x46,
+        "sysrq": 0x46,
+        "scrolllock": 0x47,
+        "pause": 0x48,
+        "break": 0x48,
+        "insert": 0x49,
+        "ins": 0x49,
+        "home": 0x4A,
+        "pageup": 0x4B,
+        "pgup": 0x4B,
+        "delete": 0x4C,
+        "del": 0x4C,
+        "end": 0x4D,
+        "pagedown": 0x4E,
+        "pgdn": 0x4E,
+        "right": 0x4F,
+        "arrowright": 0x4F,
+        "left": 0x50,
+        "arrowleft": 0x50,
+        "down": 0x51,
+        "arrowdown": 0x51,
+        "up": 0x52,
+        "arrowup": 0x52,
+        "numlock": 0x53,
+        "kp_div": 0x54,
+        "kp_mul": 0x55,
+        "kp_sub": 0x56,
+        "kp_add": 0x57,
+        "kp_enter": 0x58,
+        "kp_0": 0x62,
+        "kp_dot": 0x63,
+        "nonusbackslash": 0x64,
+        "isobackslash": 0x64,
+        "intlbackslash": 0x64,
+        "menu": 0x65,
+        "app": 0x65,
+        "application": 0x65,
+        "contextmenu": 0x65,
+    }
+    for i in range(26):
+        keys[chr(ord("a") + i)] = 0x04 + i
+    for d in range(1, 10):
+        keys[str(d)] = 0x1E + (d - 1)
+        keys[f"kp_{d}"] = 0x59 + (d - 1)
+    keys["0"] = 0x27
+    for f in range(1, 13):
+        keys[f"f{f}"] = 0x3A + (f - 1)
+    for f in range(13, 25):
+        keys[f"f{f}"] = 0x68 + (f - 13)
+    return keys
+
+
+KEYS = _build_keys()
+
+
+def _base_charmap() -> dict[str, tuple[int, int]]:
+    m: dict[str, tuple[int, int]] = {
+        "\n": (0, 0x28),
+        "\t": (0, 0x2B),
+        " ": (0, 0x2C),
+        "-": (0, 0x2D),
+        "_": (LSHIFT, 0x2D),
+        "=": (0, 0x2E),
+        "+": (LSHIFT, 0x2E),
+        "[": (0, 0x2F),
+        "{": (LSHIFT, 0x2F),
+        "]": (0, 0x30),
+        "}": (LSHIFT, 0x30),
+        ";": (0, 0x33),
+        ":": (LSHIFT, 0x33),
+        ",": (0, 0x36),
+        "<": (LSHIFT, 0x36),
+        ".": (0, 0x37),
+        ">": (LSHIFT, 0x37),
+        "/": (0, 0x38),
+        "?": (LSHIFT, 0x38),
+    }
+    for i in range(26):
+        m[chr(ord("a") + i)] = (0, 0x04 + i)
+        m[chr(ord("A") + i)] = (LSHIFT, 0x04 + i)
+    for d in range(1, 10):
+        m[str(d)] = (0, 0x1E + (d - 1))
+    m["0"] = (0, 0x27)
+    for ch, code in [
+        ("!", 0x1E),
+        ("$", 0x21),
+        ("%", 0x22),
+        ("^", 0x23),
+        ("&", 0x24),
+        ("*", 0x25),
+        ("(", 0x26),
+        (")", 0x27),
+    ]:
+        m[ch] = (LSHIFT, code)
+    return m
+
+
+def _build_layouts() -> dict[str, dict[str, tuple[int, int]]]:
+    us = _base_charmap()
+    us.update({
+        "@": (LSHIFT, 0x1F),
+        "#": (LSHIFT, 0x20),
+        "\\": (0, 0x31),
+        "|": (LSHIFT, 0x31),
+        "'": (0, 0x34),
+        '"': (LSHIFT, 0x34),
+        "`": (0, 0x35),
+        "~": (LSHIFT, 0x35),
+    })
+
+    uk = _base_charmap()
+    uk.update({
+        '"': (LSHIFT, 0x1F),
+        "£": (LSHIFT, 0x20),
+        "€": (RALT, 0x21),
+        "#": (0, 0x32),
+        "~": (LSHIFT, 0x32),
+        "'": (0, 0x34),
+        "@": (LSHIFT, 0x34),
+        "`": (0, 0x35),
+        "¬": (LSHIFT, 0x35),
+        "\\": (0, 0x64),
+        "|": (LSHIFT, 0x64),
+    })
+
+    # macOS "British" layout on an ANSI USB HID keyboard (default for JetKVM)
+    uk_mac = _base_charmap()
+    uk_mac.update({
+        "@": (LSHIFT, 0x1F),
+        "£": (LSHIFT, 0x20),
+        "#": (LALT, 0x20),  # Option+3
+        "€": (LALT, 0x1F),  # Option+2
+        "\\": (0, 0x31),
+        "|": (LSHIFT, 0x31),
+        "'": (0, 0x34),
+        '"': (LSHIFT, 0x34),
+        "`": (0, 0x35),
+        "~": (LSHIFT, 0x35),
+    })
+
+    return {"us": us, "uk": uk, "uk-mac": uk_mac}
+
+
+LAYOUTS = _build_layouts()
+
+Frame = tuple[int, tuple[int, ...], int]  # (mod_mask, keycodes(<=6), delay_us)
+
+
+def parse_chord(spec: str) -> tuple[int, list[int]]:
+    parts = [p.strip().lower() for p in spec.split("+") if p.strip()]
+    if not parts:
+        raise ValueError(f"empty key spec: {spec!r}")
+    mod = 0
+    codes: list[int] = []
+    for p in parts:
+        norm = p.replace("-", "").replace("_", "")
+        if p in MODIFIERS:
+            mod |= MODIFIERS[p]
+        elif norm in MODIFIERS:
+            mod |= MODIFIERS[norm]
+        elif p in KEYS:
+            codes.append(KEYS[p])
+        elif norm in KEYS:
+            codes.append(KEYS[norm])
+        else:
+            raise ValueError(f"unknown key or modifier: {p!r} (in {spec!r})")
+    if len(codes) > 6:
+        raise ValueError(f"USB boot HID supports at most 6 simultaneous keys: {spec!r}")
+    return mod, codes
+
+
+def chord_frames(mod: int, codes: list[int], hold_ms: int, gap_ms: int, mod_ms: int) -> list[Frame]:
+    frames: list[Frame] = []
+    hold_us = hold_ms * 1000
+    gap_us = gap_ms * 1000
+    mod_us = mod_ms * 1000
+    if mod and codes:
+        frames.append((mod, (), mod_us))
+        frames.append((mod, tuple(codes), hold_us))
+        frames.append((mod, (), mod_us))
+        frames.append((0, (), gap_us))
+    elif mod:
+        frames.append((mod, (), hold_us))
+        frames.append((0, (), gap_us))
+    else:
+        frames.append((0, tuple(codes), hold_us))
+        frames.append((0, (), gap_us))
+    return frames
+
+
+def text_frames(text: str, layout: str, hold_ms: int, gap_ms: int, mod_ms: int) -> list[Frame]:
+    cmap = LAYOUTS[layout]
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    frames: list[Frame] = []
+    for idx, ch in enumerate(normalized):
+        if ch not in cmap:
+            raise ValueError(
+                f"character {ch!r} (U+{ord(ch):04X}) at index {idx} is not mapped in layout {layout!r}"
+            )
+        mod, code = cmap[ch]
+        frames.extend(chord_frames(mod, [code], hold_ms, gap_ms, mod_ms))
+    return frames
+
+
+def _resolve_ssh_addr(target: str) -> tuple[str, int]:
+    host = target.split("@", 1)[-1]
+    port = 22
+    try:
+        out = subprocess.check_output(["ssh", "-G", target], text=True, stderr=subprocess.DEVNULL)
+        for line in out.splitlines():
+            k, _, v = line.partition(" ")
+            if k == "hostname" and v:
+                host = v
+            elif k == "port" and v.isdigit():
+                port = int(v)
+    except OSError:
+        pass
+    return host, port
+
+
+def pick_target(host: str) -> str:
+    if host != "auto":
+        return host if "@" in host else (host if _has_ssh_user(host) else f"root@{host}")
+    candidates = [("root@10.42.0.191", 0.5), ("fern", 1.5)]
+    for target, timeout in candidates:
+        addr, port = _resolve_ssh_addr(target)
+        try:
+            with socket.create_connection((addr, port), timeout=timeout):
+                return target if "@" in target or _has_ssh_user(target) else f"root@{target}"
+        except OSError:
+            continue
+    raise RuntimeError("JetKVM unreachable (tried 10.42.0.191 and fern on port 22)")
+
+
+def _has_ssh_user(alias: str) -> bool:
+    try:
+        out = subprocess.check_output(["ssh", "-G", alias], text=True, stderr=subprocess.DEVNULL)
+        for line in out.splitlines():
+            if line.startswith("user "):
+                return line.split(" ", 1)[1].strip() == "root"
+    except OSError:
+        pass
+    return False
+
+
+def format_frames(frames: list[Frame]) -> str:
+    lines: list[str] = []
+    for mod, codes, us in frames:
+        padded = list(codes) + [0] * (6 - len(codes))
+        octs = [f"{b:03o}" for b in [mod, *padded]]
+        lines.append(f"{' '.join(octs)} {us}")
+    return "\n".join(lines) + "\n"
+
+
+def ssh_run(target: str, remote_cmd: str, stdin_text: str | None = None, capture: bool = False) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            target,
+            remote_cmd,
+        ],
+        input=stdin_text,
+        text=True,
+        capture_output=capture,
+    )
+
+
+def check_status(host: str) -> int:
+    target = pick_target(host)
+    cmd = (
+        'udc=$(cat /sys/class/udc/*/state 2>/dev/null | head -n 1); '
+        'ip=$(ip -4 -o addr show eth0 2>/dev/null | awk "{print \\$4}" | cut -d/ -f1); '
+        'ts=$(ip -4 -o addr show tailscale0 2>/dev/null | awk "{print \\$4}" | cut -d/ -f1); '
+        'up=$(uptime | sed "s/^ *//"); '
+        'printf "ssh=%s usb=%s lan=%s tailscale=%s\\n%s\\n" "$1" "${udc:-unknown}" "${ip:-none}" "${ts:-none}" "$up"'
+    )
+    proc = ssh_run(target, f"sh -c '{cmd}' _ {target}", capture=True)
+    if proc.returncode != 0:
+        print(proc.stderr.strip() or f"ssh to {target} failed", file=sys.stderr)
+        return 1
+    print(proc.stdout, end="")
+    return 0
+
+
+def send_frames(target: str, frames: list[Frame]) -> None:
+    remote_sh = (
+        "trap 'printf \"\\000\\000\\000\\000\\000\\000\\000\\000\" > /dev/hidg0 2>/dev/null' EXIT HUP INT TERM; "
+        "while read -r m k1 k2 k3 k4 k5 k6 us; do "
+        "printf \"\\\\${m}\\000\\\\${k1}\\\\${k2}\\\\${k3}\\\\${k4}\\\\${k5}\\\\${k6}\" > /dev/hidg0 || exit 1; "
+        "if [ \"$us\" -gt 0 ]; then usleep \"$us\"; fi; "
+        "done"
+    )
+    proc = ssh_run(target, remote_sh, stdin_text=format_frames(frames))
+    if proc.returncode != 0:
+        raise RuntimeError(f"ssh exited with status {proc.returncode}")
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Type text or send USB HID key chords to JetKVM.")
+    p.add_argument("text", nargs="*", help="Text to type (joined by spaces). Reads stdin if omitted and no -k/--seq/--release/--status.")
+    p.add_argument("--status", action="store_true", help="Check JetKVM reachability and USB gadget state.")
+    p.add_argument("-n", "--enter", action="store_true", help="Press Enter after typing text.")
+    p.add_argument("-k", "--key", action="append", default=[], help="Send key or chord, e.g. ctrl+c, cmd+shift+s, f12 (repeatable).")
+    p.add_argument("--seq", nargs="+", metavar="STEP", help="Ordered steps: text:<str>, key:<chord>, sleep:<ms>.")
+    p.add_argument("--release", action="store_true", help="Send an all-keys-up release report.")
+    p.add_argument("-l", "--layout", choices=sorted(LAYOUTS), default=os.environ.get("KVM_LAYOUT", "us"),
+                   help="Target keyboard layout (default: $KVM_LAYOUT or us).")
+    p.add_argument("-H", "--host", default=os.environ.get("KVM_HOST", "auto"),
+                   help="JetKVM SSH host (default: auto -> 10.42.0.191 then fern).")
+    p.add_argument("--hold", type=int, default=25, help="Key press hold time in ms (default: 25).")
+    p.add_argument("--gap", type=int, default=20, help="Gap after key release in ms (default: 20).")
+    p.add_argument("--mod-delay", type=int, default=12, help="Modifier lead/trail time in ms (default: 12).")
+    p.add_argument("--dry-run", action="store_true", help="Print HID frames instead of sending.")
+    p.add_argument("--key-list", action="store_true", help="List supported modifier and key names.")
+    args = p.parse_args()
+
+    if args.key_list:
+        print("Modifiers:", ", ".join(sorted(MODIFIERS)))
+        print("Keys:", ", ".join(sorted(KEYS)))
+        return 0
+
+    if args.status:
+        return check_status(args.host)
+
+    frames: list[Frame] = []
+
+    if args.release:
+        frames.append((0, (), 0))
+
+    if args.seq:
+        for step in args.seq:
+            if step.startswith("text:"):
+                frames.extend(text_frames(step[5:], args.layout, args.hold, args.gap, args.mod_delay))
+            elif step.startswith("key:"):
+                mod, codes = parse_chord(step[4:])
+                frames.extend(chord_frames(mod, codes, max(args.hold, 35), args.gap, args.mod_delay))
+            elif step.startswith("sleep:"):
+                ms = int(step[6:])
+                frames.append((0, (), ms * 1000))
+            else:
+                p.error(f"invalid --seq step {step!r}; expected text:..., key:..., or sleep:...")
+
+    if args.text:
+        joined = " ".join(args.text)
+        frames.extend(text_frames(joined, args.layout, args.hold, args.gap, args.mod_delay))
+        if args.enter:
+            frames.extend(chord_frames(0, [KEYS["enter"]], args.hold, args.gap, args.mod_delay))
+    elif not args.key and not args.seq and not args.release:
+        if sys.stdin.isatty():
+            p.print_help()
+            return 2
+        stdin_text = sys.stdin.read()
+        if stdin_text:
+            frames.extend(text_frames(stdin_text, args.layout, args.hold, args.gap, args.mod_delay))
+        if args.enter:
+            frames.extend(chord_frames(0, [KEYS["enter"]], args.hold, args.gap, args.mod_delay))
+
+    for spec in args.key:
+        mod, codes = parse_chord(spec)
+        frames.extend(chord_frames(mod, codes, max(args.hold, 35), args.gap, args.mod_delay))
+
+    if not frames:
+        return 0
+
+    if args.dry_run:
+        print(format_frames(frames), end="")
+        return 0
+
+    target = pick_target(args.host)
+    send_frames(target, frames)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(f"kvm-type: {exc}", file=sys.stderr)
+        raise SystemExit(1)
