@@ -1,0 +1,89 @@
+#!/bin/sh
+# ctrl+f in an Antigravity CLI (agy) window (see kitty.conf): interactive
+# browser-style search over the conversation (your messages and agy's replies,
+# no tool output or thinking) via agy-transcript.
+#   local agy:            kitty overlay over the window.
+#   agy in tmux on cumin: prefix F opens agy-transcript in a tmux popup there
+#                         (pressing ctrl+f again while the popup is open sends
+#                         Esc to close it).
+# Run by kitty's remote_control_script, so `kitty @` reaches the right kitty.
+win="--match=state:focused"
+pid=$(kitty @ ls "$win" | python3 -c '
+import glob, json, os, re, sys
+from pathlib import Path
+
+uuid_re = re.compile(r"/presence/[0-9a-f-]{36}\.lock$")
+
+def children(p):
+    out = []
+    for path in glob.glob(f"/proc/{p}/task/*/children"):
+        try:
+            out.extend(int(x) for x in open(path).read().split())
+        except OSError:
+            pass
+    return out
+
+def has_presence(p):
+    try:
+        for f in os.listdir(f"/proc/{p}/fd"):
+            try:
+                if uuid_re.search(os.readlink(f"/proc/{p}/fd/{f}")):
+                    return True
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return False
+
+def is_agy(p):
+    try:
+        comm = Path(f"/proc/{p}/comm").read_text().strip()
+        if comm == "agy" or comm.startswith("agy."):
+            return True
+        exe = os.readlink(f"/proc/{p}/exe").removesuffix(" (deleted)")
+        base = os.path.basename(exe)
+        return base == "agy" or base.startswith("agy.")
+    except OSError:
+        return False
+
+roots = []
+for os_win in json.load(sys.stdin):
+    for tab in os_win["tabs"]:
+        for w in tab["windows"]:
+            for fp in w.get("foreground_processes", []):
+                if "pid" in fp:
+                    roots.append(fp["pid"])
+            if "pid" in w:
+                roots.append(w["pid"])
+
+seen = set()
+queue = list(roots)
+fallback = None
+while queue:
+    p = queue.pop(0)
+    if p in seen:
+        continue
+    seen.add(p)
+    if has_presence(p):
+        print(p)
+        sys.exit(0)
+    if fallback is None and is_agy(p):
+        fallback = p
+    queue.extend(children(p))
+
+if fallback is not None:
+    print(fallback)
+')
+if [ -n "$pid" ]; then
+    kitty @ launch "$win" --type=overlay --title "find in conversation" \
+        "$HOME/.local/bin/agy-transcript" --pid "$pid"
+else
+    # Remote agy in tmux on cumin: toggle closed if the popup is already up.
+    screen=$(kitty @ get-text "$win" 2>/dev/null)
+    if printf '%s\n' "$screen" | grep -qE '╭─+ agy-find ─+╮|find: .*esc close'; then
+        kitty @ send-key "$win" escape
+    else
+        kitty @ send-key "$win" ctrl+a
+        kitty @ send-text "$win" F
+    fi
+fi

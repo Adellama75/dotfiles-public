@@ -10,6 +10,7 @@ and a `bin` package of small scripts: `clp` copies files/stdin to the clipboard 
 `airdrop` sends/receives files with Apple devices via OWL + OpenDrop,
 `sioyek-copy-on-select` mirrors sioyek's mouse selection into the clipboard so ctrl+v works; needs python3-xlib, xinput, xclip).
 `claude-transcript` shows a running Claude Code session's conversation (your messages and its replies, no tool output) in less.
+`agy-transcript` is an interactive browser-style search over a running `agy` conversation (your messages and replies only, no tool output/thinking; live yellow/orange highlights, Enter / shift+Enter / Up / Down, Esc or ctrl+f to close), wired to `ctrl+f` in kitty `agy` windows via `agy-find` (overlay locally, tmux popup via `prefix F` on cumin).
 `clamshell` (`cs`) toggles Lavender's "Stay Awake" inhibitor (`nosleep.service`, synced with the GNOME Quick Settings toggle; forwards from cumin over ssh).
 `kvm-type` sends text and USB HID key chords (ctrl, shift, alt/opt, cmd/meta, function keys, arrows; `us`/`uk`/`uk-mac` layouts) to a JetKVM over SSH (`/dev/hidg0`).
 `claude-mods/` is not a stow package: it holds Claude Code mods, added once with `claude plugin marketplace add ~/dotfiles-public/claude-mods` and `claude plugin install find@ada-mods`.

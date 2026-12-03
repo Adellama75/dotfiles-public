@@ -1,0 +1,1726 @@
+#!/usr/bin/env python3
+"""Interactive browser-style search over an Antigravity CLI (agy) conversation.
+
+Usage:
+  agy-transcript --pid <agy pid>        (local kitty overlay)
+  agy-transcript --pane-pid <pid>       (tmux #{pane_pid}: finds agy under it)
+  agy-transcript --session <conv id>    (by conversation UUID)
+  agy-transcript --file <path>          (direct transcript_full.jsonl path)
+  agy-transcript --dump ...             (print parsed conversation and exit)
+  agy-transcript --query <text> ...     (open with an initial search query)
+
+Searches only your messages and agy's replies (never tool output or thinking),
+matching drawn markdown text (smart case: lowercase is case-insensitive).
+Highlights every match live in yellow and the selected match in orange:
+  Enter / Down / Ctrl+N       next match (oldest first, wraps)
+  Shift+Enter / Up / Ctrl+P   previous match
+  PgUp / PgDn / wheel         scroll freely
+  Esc / Tab / Ctrl+F / Ctrl+C close
+"""
+from __future__ import annotations
+
+import codecs
+import dataclasses
+import errno
+import glob
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import sqlite3
+import sys
+import termios
+import tty
+import unicodedata
+from datetime import datetime
+from pathlib import Path
+
+AGY_DIR = Path.home() / ".gemini" / "antigravity-cli"
+UUID_RE = re.compile(
+    r"/presence/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$"
+)
+
+# Palette matching Claude's `find` mod and Catppuccin Mocha.
+RESET = "\x1b[0m"
+BOLD = "\x1b[1m"
+DIM = "\x1b[2m"
+ITALIC = "\x1b[3m"
+STRIKE = "\x1b[9m"
+
+FG_YOU = "\x1b[38;2;240;160;75m"        # orange (#F0A04B)
+FG_AGY = "\x1b[38;2;203;166;247m"       # mauve  (#CBA6F7)
+FG_CODE = "\x1b[38;2;137;180;250m"      # blue   (#89B4FA)
+FG_MUTED = "\x1b[38;2;108;112;134m"     # overlay0 (#6C7086)
+FG_ERR = "\x1b[38;2;243;139;168m"       # red    (#F38BA8)
+
+MARK_SELECTED = "\x1b[38;2;21;21;32;48;2;240;160;75m"  # #151520 on #F0A04B
+MARK_OTHER = "\x1b[38;2;21;21;32;48;2;249;226;175m"    # #151520 on #F9E2AF
+
+ESCAPABLE = set(r"\`*_{}[]()#+-.!|~>")
+LINK_RE = re.compile(r"^\[([^\]]+)\]\(([^)\s]+)\)")
+FENCE_RE = re.compile(r"^\s*(```|~~~)")
+TABLE_RULE_RE = re.compile(r"^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$")
+HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.*)$")
+HR_RE = re.compile(r"^\s*([-*_])(\s*\1){2,}\s*$")
+ITEM_RE = re.compile(r"^(\s*(?:[-*+]|\d+[.)])\s+)(.*)$")
+QUOTE_RE = re.compile(r"^\s*>\s?(.*)$")
+INDENT_RE = re.compile(r"^\s*")
+WORD_SPLIT_RE = re.compile(r"( +)")
+
+USER_REQ_OPEN = "<USER_REQUEST>"
+USER_REQ_CLOSE = "</USER_REQUEST>"
+USER_META_TAGS = (
+    "ADDITIONAL_METADATA",
+    "USER_SETTINGS_CHANGE",
+    "SKILL",
+    "SUBAGENT",
+)
+USER_REQ_RE = re.compile(
+    r"<USER_REQUEST>\r?\n?(.*?)\r?\n?</USER_REQUEST>"
+    r"(?=\s*(?:<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SKILL|SUBAGENT|SYSTEM)|\Z))",
+    re.S,
+)
+STRIP_META_RE = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SKILL|SUBAGENT)>.*?"
+    r"</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SKILL|SUBAGENT)>",
+    re.S,
+)
+
+
+# ---------------------------------------------------------------------------
+# Process & transcript discovery
+# ---------------------------------------------------------------------------
+
+def _child_pids(pid: int) -> list[int]:
+    kids: list[int] = []
+    seen: set[int] = set()
+    for path in glob.glob(f"/proc/{pid}/task/*/children"):
+        try:
+            with open(path) as f:
+                for tok in f.read().split():
+                    c = int(tok)
+                    if c not in seen:
+                        seen.add(c)
+                        kids.append(c)
+        except OSError:
+            continue
+    return kids
+
+
+def _presence_session(pid: int) -> str | None:
+    try:
+        entries = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return None
+    for name in entries:
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{name}")
+        except OSError:
+            continue
+        m = UUID_RE.search(target)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _is_agy_proc(pid: int) -> bool:
+    try:
+        comm = Path(f"/proc/{pid}/comm").read_text().strip()
+        if comm == "agy" or comm.startswith("agy."):
+            return True
+        exe = os.readlink(f"/proc/{pid}/exe")
+        base = os.path.basename(exe.removesuffix(" (deleted)"))
+        return base == "agy" or base.startswith("agy.")
+    except OSError:
+        return False
+
+
+def find_agy_session(root_pid: int) -> tuple[str | None, bool]:
+    """BFS from root_pid. Returns (conversation_id, saw_agy_process)."""
+    queue = [root_pid]
+    visited: set[int] = set()
+    saw_agy = False
+    while queue:
+        p = queue.pop(0)
+        if p in visited:
+            continue
+        visited.add(p)
+        sid = _presence_session(p)
+        if sid:
+            return sid, True
+        if _is_agy_proc(p):
+            saw_agy = True
+        queue.extend(_child_pids(p))
+    return None, saw_agy
+
+
+def transcript_path_for(conv_id: str) -> Path:
+    logs = AGY_DIR / "brain" / conv_id / ".system_generated" / "logs"
+    full = logs / "transcript_full.jsonl"
+    if full.is_file():
+        return full
+    compact = logs / "transcript.jsonl"
+    if compact.is_file():
+        return compact
+    raise SystemExit(f"no transcript found for conversation {conv_id}")
+
+
+def conversation_title(conv_id: str) -> str:
+    db = AGY_DIR / "conversation_summaries.db"
+    if not db.is_file():
+        return ""
+    try:
+        with sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5) as conn:
+            row = conn.execute(
+                "SELECT title FROM conversation_summaries WHERE conversation_id = ?",
+                (conv_id,),
+            ).fetchone()
+            return str(row[0]) if row and row[0] else ""
+    except sqlite3.Error:
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# Transcript parsing (user messages & agy replies only)
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass(slots=True)
+class Message:
+    role: str  # "you" | "agy"
+    ts: str
+    text: str
+
+
+def extract_user_text(raw: str) -> str:
+    if not raw:
+        return ""
+    if USER_REQ_OPEN in raw:
+        m = USER_REQ_RE.search(raw)
+        if m:
+            return m.group(1).strip()
+        start = raw.find(USER_REQ_OPEN) + len(USER_REQ_OPEN)
+        end = raw.rfind(USER_REQ_CLOSE)
+        if end > start:
+            return raw[start:end].strip()
+    cleaned = STRIP_META_RE.sub("", raw).strip()
+    if cleaned.startswith("<") and ">" in cleaned:
+        return ""
+    return cleaned
+
+
+def load_messages(path: Path) -> list[Message]:
+    out: list[Message] = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            # Fast pre-filter: skip GENERIC tool outputs without JSON decoding.
+            if "USER_INPUT" not in line and "PLANNER_RESPONSE" not in line:
+                continue
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            kind = e.get("type")
+            ts = e.get("created_at") or ""
+            if kind == "USER_INPUT":
+                text = extract_user_text(str(e.get("content") or ""))
+                if text:
+                    out.append(Message("you", ts, text))
+            elif kind == "PLANNER_RESPONSE":
+                text = str(e.get("content") or "").strip()
+                if text:
+                    out.append(Message("agy", ts, text))
+    return out
+
+
+def format_ts(ts: str) -> str:
+    try:
+        t = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
+        return t.strftime("%a %d %b %H:%M")
+    except (AttributeError, ValueError):
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# Markdown -> styled spans & blocks (ported from claude-mods/find/markdown.ts)
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Style:
+    bold: bool = False
+    italic: bool = False
+    strike: bool = False
+    dim: bool = False
+    code: bool = False
+    fg: str = ""
+
+    def ansi(self, mark: str = "") -> str:
+        parts: list[str] = []
+        if self.bold:
+            parts.append(BOLD)
+        if self.italic:
+            parts.append(ITALIC)
+        if self.strike:
+            parts.append(STRIKE)
+        if mark == "selected":
+            parts.append(MARK_SELECTED)
+        elif mark == "other":
+            parts.append(MARK_OTHER)
+        else:
+            if self.dim:
+                parts.append(DIM)
+            if self.fg:
+                parts.append(self.fg)
+            elif self.code:
+                parts.append(FG_CODE)
+        return "".join(parts)
+
+
+PLAIN = Style()
+DIM_STYLE = Style(dim=True)
+CODE_STYLE = Style(code=True)
+HEADING_STYLE = Style(bold=True)
+QUOTE_STYLE = Style(italic=True, dim=True)
+YOU_HDR_STYLE = Style(bold=True, fg=FG_YOU)
+AGY_HDR_STYLE = Style(bold=True, fg=FG_AGY)
+YOU_GUTTER_STYLE = Style(fg=FG_YOU, dim=True)
+SEP_STYLE = Style(fg=FG_MUTED)
+
+
+@dataclasses.dataclass(slots=True)
+class Span:
+    text: str
+    style: Style = PLAIN
+
+
+def sanitize_text(text: str) -> str:
+    """Replace tabs and control characters so terminal escapes can never leak."""
+    if not text:
+        return ""
+    if "\t" in text:
+        text = text.replace("\t", "    ")
+    if "\r" in text:
+        text = text.replace("\r", "")
+    # Fast check: printable ASCII + standard Unicode without control codes.
+    out: list[str] | None = None
+    for idx, ch in enumerate(text):
+        cp = ord(ch)
+        if cp < 32 or (0x7F <= cp <= 0x9F):
+            if out is None:
+                out = list(text[:idx])
+            out.append(" ")
+        elif out is not None:
+            out.append(ch)
+    return "".join(out) if out is not None else text
+
+
+def _closes(source: str, start: int, mark: str) -> bool:
+    at = source.find(mark, start)
+    while at >= 0:
+        if at > start and source[at - 1] != " ":
+            return True
+        at = source.find(mark, at + 1)
+    return False
+
+
+def _is_word(ch: str | None) -> bool:
+    return ch is not None and (ch.isalnum())
+
+
+def parse_inline(source: str, base: Style = PLAIN) -> list[Span]:
+    source = sanitize_text(source)
+    out: list[Span] = []
+    bold = False
+    italic = False
+    strike = False
+    buf: list[str] = []
+
+    def flush() -> None:
+        if not buf:
+            return
+        st = Style(
+            bold=base.bold or bold,
+            italic=base.italic or italic,
+            strike=base.strike or strike,
+            dim=base.dim,
+            code=base.code,
+            fg=base.fg,
+        )
+        out.append(Span("".join(buf), st))
+        buf.clear()
+
+    n = len(source)
+    i = 0
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else None
+        before = source[i - 1] if i > 0 else None
+
+        if ch == "\\" and nxt is not None and nxt in ESCAPABLE:
+            buf.append(nxt)
+            i += 2
+            continue
+
+        if ch == "`":
+            ticks = 1
+            while i + ticks < n and source[i + ticks] == "`":
+                ticks += 1
+            fence = "`" * ticks
+            end = source.find(fence, i + ticks)
+            if end >= 0:
+                flush()
+                code_text = source[i + ticks : end]
+                if code_text:
+                    out.append(
+                        Span(
+                            code_text,
+                            Style(
+                                bold=base.bold,
+                                italic=base.italic,
+                                strike=base.strike,
+                                dim=base.dim,
+                                code=True,
+                                fg=base.fg,
+                            ),
+                        )
+                    )
+                i = end + ticks
+                continue
+
+        if ch == "[":
+            m = LINK_RE.match(source[i:])
+            if m:
+                flush()
+                link_base = Style(
+                    bold=base.bold or bold,
+                    italic=base.italic or italic,
+                    strike=base.strike or strike,
+                    dim=base.dim,
+                    code=base.code,
+                    fg=base.fg,
+                )
+                out.extend(parse_inline(m.group(1), link_base))
+                i += len(m.group(0))
+                continue
+
+        if ch == "~" and nxt == "~":
+            if strike or _closes(source, i + 2, "~~"):
+                flush()
+                strike = not strike
+                i += 2
+                continue
+
+        if ch in ("*", "_"):
+            is_double = nxt == ch
+            width = 2 if is_double else 1
+            after = source[i + width] if i + width < n else None
+            is_inside_word = ch == "_" and _is_word(before) and _is_word(after)
+            is_on = bold if is_double else italic
+            can_close = is_on and before is not None and before != " "
+            can_open = (
+                not is_on
+                and after is not None
+                and after != " "
+                and _closes(source, i + width, ch * width)
+            )
+            if not is_inside_word and (can_close or can_open):
+                flush()
+                if is_double:
+                    bold = not bold
+                else:
+                    italic = not italic
+                i += width
+                continue
+
+        buf.append(ch)
+        i += 1
+
+    flush()
+    return out
+
+
+def _table_cells(row: str, base: Style = PLAIN) -> list[list[Span]]:
+    body = row.strip()
+    if body.startswith("|"):
+        body = body[1:]
+    if body.endswith("|"):
+        body = body[:-1]
+    parts: list[str] = []
+    cell: list[str] = []
+    in_code = False
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "\\" and i + 1 < n and body[i + 1] == "|":
+            cell.append("|")
+            i += 2
+            continue
+        if ch == "`":
+            in_code = not in_code
+            cell.append(ch)
+        elif ch == "|" and not in_code:
+            parts.append("".join(cell))
+            cell.clear()
+        else:
+            cell.append(ch)
+        i += 1
+    parts.append("".join(cell))
+    return [parse_inline(p.strip(), base) for p in parts]
+
+
+def split_blocks(markdown: str) -> list[str]:
+    out: list[str] = []
+    cur: list[str] = []
+    fenced = False
+    for line in markdown.split("\n"):
+        if FENCE_RE.match(line):
+            fenced = not fenced
+        if not fenced and not line.strip():
+            if cur:
+                out.append("\n".join(cur))
+                cur = []
+        else:
+            cur.append(line)
+    if cur:
+        out.append("\n".join(cur))
+    return out
+
+
+def _safe_lower(text: str) -> str:
+    """1-to-1 length-preserving lowercase so match offsets never drift."""
+    lo = text.lower()
+    if len(lo) == len(text):
+        return lo
+    return "".join(c.lower() if len(c.lower()) == 1 else c for c in text)
+
+
+@dataclasses.dataclass(slots=True)
+class Unit:
+    unit_id: int
+    spans: list[Span]
+    visible: str
+    visible_lower: str
+
+
+@dataclasses.dataclass(slots=True)
+class HeaderBlock:
+    role: str
+    ts_str: str
+
+
+@dataclasses.dataclass(slots=True)
+class SpacerBlock:
+    pass
+
+
+@dataclasses.dataclass(slots=True)
+class HrBlock:
+    pass
+
+
+@dataclasses.dataclass(slots=True)
+class LineBlock:
+    prefix: str
+    prefix_style: Style
+    cont_prefix: str
+    cont_style: Style
+    unit_id: int
+
+
+@dataclasses.dataclass(slots=True)
+class TableBlock:
+    header: list[int]          # unit_ids
+    rows: list[list[int]]      # rows of unit_ids
+
+
+Block = HeaderBlock | SpacerBlock | HrBlock | LineBlock | TableBlock
+
+
+class Document:
+    def __init__(self, messages: list[Message]) -> None:
+        self.messages = messages
+        self.units: list[Unit] = []
+        self.blocks: list[Block] = []
+        self._build()
+
+    def _add_unit(self, spans: list[Span]) -> int:
+        uid = len(self.units)
+        vis = "".join(s.text for s in spans)
+        self.units.append(Unit(uid, spans, vis, _safe_lower(vis)))
+        return uid
+
+    def _build(self) -> None:
+        last_role: str | None = None
+        for idx, msg in enumerate(self.messages):
+            if idx > 0:
+                self.blocks.append(SpacerBlock())
+            if msg.role != last_role:
+                self.blocks.append(HeaderBlock(msg.role, format_ts(msg.ts)))
+                last_role = msg.role
+            if msg.role == "you":
+                lines = msg.text.split("\n")
+                for li, raw_line in enumerate(lines):
+                    clean = sanitize_text(raw_line)
+                    uid = self._add_unit([Span(clean, PLAIN)] if clean else [])
+                    pref = "❯ " if li == 0 else "  "
+                    self.blocks.append(
+                        LineBlock(pref, YOU_GUTTER_STYLE, "  ", PLAIN, uid)
+                    )
+            else:
+                self._build_assistant(msg.text)
+
+    def _build_assistant(self, markdown: str) -> None:
+        raw_blocks = split_blocks(markdown)
+        for bi, block in enumerate(raw_blocks):
+            if bi > 0:
+                self.blocks.append(SpacerBlock())
+            lines = block.split("\n")
+            first = lines[0] if lines else ""
+            if FENCE_RE.match(first):
+                body = lines[1:]
+                if body and FENCE_RE.match(body[-1]):
+                    body = body[:-1]
+                for code_line in body:
+                    clean = sanitize_text(code_line)
+                    uid = self._add_unit([Span(clean, CODE_STYLE)] if clean else [])
+                    self.blocks.append(
+                        LineBlock("  ", CODE_STYLE, "  ", CODE_STYLE, uid)
+                    )
+                continue
+
+            if (
+                len(lines) >= 2
+                and "|" in first
+                and "-" in lines[1]
+                and TABLE_RULE_RE.match(lines[1])
+            ):
+                hdr_cells = _table_cells(first, HEADING_STYLE)
+                hdr_ids = [self._add_unit(c) for c in hdr_cells]
+                row_ids: list[list[int]] = []
+                for row_line in lines[2:]:
+                    if not row_line.strip():
+                        continue
+                    row_ids.append([self._add_unit(c) for c in _table_cells(row_line)])
+                self.blocks.append(TableBlock(hdr_ids, row_ids))
+                continue
+
+            for raw_line in lines:
+                m = HEADING_RE.match(raw_line)
+                if m:
+                    uid = self._add_unit(parse_inline(m.group(1), HEADING_STYLE))
+                    self.blocks.append(LineBlock("", PLAIN, "", PLAIN, uid))
+                    continue
+                if HR_RE.match(raw_line):
+                    self.blocks.append(HrBlock())
+                    continue
+                m = ITEM_RE.match(raw_line)
+                if m:
+                    pref = sanitize_text(m.group(1))
+                    uid = self._add_unit(parse_inline(m.group(2), PLAIN))
+                    cont = " " * display_width(pref)
+                    self.blocks.append(LineBlock(pref, DIM_STYLE, cont, PLAIN, uid))
+                    continue
+                m = QUOTE_RE.match(raw_line)
+                if m:
+                    uid = self._add_unit(parse_inline(m.group(1), QUOTE_STYLE))
+                    self.blocks.append(
+                        LineBlock("│ ", DIM_STYLE, "│ ", DIM_STYLE, uid)
+                    )
+                    continue
+                indent = sanitize_text(INDENT_RE.match(raw_line).group(0))  # type: ignore[union-attr]
+                uid = self._add_unit(parse_inline(raw_line[len(indent) :], PLAIN))
+                self.blocks.append(LineBlock(indent, PLAIN, indent, PLAIN, uid))
+
+
+# ---------------------------------------------------------------------------
+# Display width & layout (wraps once per terminal width, not per keystroke)
+# ---------------------------------------------------------------------------
+
+def char_width(ch: str) -> int:
+    cp = ord(ch)
+    if 0x20 <= cp < 0x7F:
+        return 1
+    if cp < 0x20 or (0x7F <= cp <= 0x9F):
+        return 0
+    cat = unicodedata.category(ch)
+    if cat in ("Mn", "Me", "Cf"):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def display_width(text: str) -> int:
+    if text.isascii():
+        return len(text)
+    return sum(char_width(c) for c in text)
+
+
+def truncate_to_width(text: str, max_w: int) -> tuple[str, int]:
+    if max_w <= 0:
+        return "", 0
+    if text.isascii():
+        if len(text) <= max_w:
+            return text, len(text)
+        return text[:max_w], max_w
+    w = 0
+    out: list[str] = []
+    for ch in text:
+        cw = char_width(ch)
+        if w + cw > max_w:
+            break
+        out.append(ch)
+        w += cw
+    return "".join(out), w
+
+
+@dataclasses.dataclass(slots=True)
+class Chunk:
+    text: str
+    style: Style
+    unit_id: int = -1      # -1 for static chunks (gutters, borders, headers)
+    char_start: int = 0    # offset in Unit.visible
+
+
+class Layout:
+    def __init__(self, doc: Document, cols: int) -> None:
+        self.doc = doc
+        self.cols = max(20, cols)
+        self.vlines: list[list[Chunk]] = []
+        # unit_id -> list of (char_start, char_end, vline_idx)
+        self.unit_rows: list[list[tuple[int, int, int]]] = [
+            [] for _ in range(len(doc.units))
+        ]
+        self._build()
+
+    def _wrap_spans(
+        self, uid: int, spans: list[Span], max_w: int
+    ) -> list[list[Chunk]]:
+        max_w = max(4, max_w)
+        if not spans:
+            return [[]]
+        lines: list[list[Chunk]] = [[]]
+        used = 0
+
+        def push(text: str, style: Style, offset: int) -> None:
+            nonlocal used
+            if not text:
+                return
+            line = lines[-1]
+            if (
+                line
+                and line[-1].unit_id == uid
+                and line[-1].style == style
+                and line[-1].char_start + len(line[-1].text) == offset
+            ):
+                line[-1].text += text
+            else:
+                line.append(Chunk(text, style, uid, offset))
+            used += display_width(text)
+
+        def break_line() -> None:
+            nonlocal used
+            lines.append([])
+            used = 0
+
+        # Group non-space runs across adjacent spans so punctuation adjacent to
+        # inline code/bold (e.g. `(` + `code` + `)`) wraps together as one word.
+        word_buf: list[tuple[str, Style, int]] = []
+
+        def flush_word() -> None:
+            if not word_buf:
+                return
+            word_w = sum(display_width(t) for t, _, _ in word_buf)
+            if used > 0 and used + word_w > max_w:
+                break_line()
+            for token, st, tok_off in word_buf:
+                tok_w = display_width(token)
+                if tok_w <= max_w - used:
+                    push(token, st, tok_off)
+                else:
+                    i = 0
+                    tlen = len(token)
+                    while i < tlen:
+                        if used >= max_w:
+                            break_line()
+                        avail = max_w - used
+                        chunk_chars: list[str] = []
+                        cw_sum = 0
+                        start_i = i
+                        while i < tlen:
+                            ch = token[i]
+                            cw = char_width(ch)
+                            if chunk_chars and cw_sum + cw > avail:
+                                break
+                            if not chunk_chars and cw > avail:
+                                chunk_chars.append(ch)
+                                cw_sum += cw
+                                i += 1
+                                break
+                            chunk_chars.append(ch)
+                            cw_sum += cw
+                            i += 1
+                        push("".join(chunk_chars), st, tok_off + start_i)
+                        if i < tlen:
+                            break_line()
+            word_buf.clear()
+
+        offset = 0
+        for span in spans:
+            st = span.style
+            pos = 0
+            for token in WORD_SPLIT_RE.split(span.text):
+                if not token:
+                    continue
+                tok_off = offset + pos
+                pos += len(token)
+                if token[0] == " ":
+                    flush_word()
+                    tok_w = display_width(token)
+                    if used > 0 and used + tok_w <= max_w:
+                        push(token, st, tok_off)
+                else:
+                    word_buf.append((token, st, tok_off))
+            offset += len(span.text)
+        flush_word()
+
+        # Drop trailing space on wrapped lines so table padding stays aligned.
+        for line in lines:
+            if line and line[-1].text.endswith(" "):
+                stripped = line[-1].text.rstrip(" ")
+                if stripped:
+                    line[-1].text = stripped
+                else:
+                    line.pop()
+        return lines
+
+    def _record_line(self, chunks: list[Chunk]) -> int:
+        vidx = len(self.vlines)
+        self.vlines.append(chunks)
+        for ch in chunks:
+            if ch.unit_id >= 0 and ch.text:
+                self.unit_rows[ch.unit_id].append(
+                    (ch.char_start, ch.char_start + len(ch.text), vidx)
+                )
+        return vidx
+
+    def _build(self) -> None:
+        body_cols = self.cols
+        for blk in self.doc.blocks:
+            if isinstance(blk, SpacerBlock):
+                self._record_line([])
+            elif isinstance(blk, HrBlock):
+                w = min(40, max(10, body_cols - 4))
+                self._record_line([Chunk("─" * w, DIM_STYLE)])
+            elif isinstance(blk, HeaderBlock):
+                label = f"── {blk.role}"
+                style = YOU_HDR_STYLE if blk.role == "you" else AGY_HDR_STYLE
+                chunks = [Chunk(label, style)]
+                if blk.ts_str:
+                    chunks.append(Chunk(f"  {blk.ts_str}", DIM_STYLE))
+                self._record_line(chunks)
+            elif isinstance(blk, LineBlock):
+                unit = self.doc.units[blk.unit_id]
+                pref_w = display_width(blk.prefix)
+                cont_w = display_width(blk.cont_prefix)
+                max_w = max(8, body_cols - max(pref_w, cont_w))
+                wrapped = self._wrap_spans(blk.unit_id, unit.spans, max_w)
+                for wi, segs in enumerate(wrapped):
+                    row: list[Chunk] = []
+                    if wi == 0 and blk.prefix:
+                        row.append(Chunk(blk.prefix, blk.prefix_style))
+                    elif wi > 0 and blk.cont_prefix:
+                        row.append(Chunk(blk.cont_prefix, blk.cont_style))
+                    row.extend(segs)
+                    self._record_line(row)
+            elif isinstance(blk, TableBlock):
+                self._layout_table(blk, body_cols)
+
+    def _layout_table(self, tbl: TableBlock, cols: int) -> None:
+        all_rows = [tbl.header] + tbl.rows
+        ncols = max((len(r) for r in all_rows), default=0)
+        if ncols == 0:
+            return
+        widths = [3] * ncols
+        for r in all_rows:
+            for c_idx in range(ncols):
+                if c_idx < len(r):
+                    w = display_width(self.doc.units[r[c_idx]].visible)
+                    if w > widths[c_idx]:
+                        widths[c_idx] = w
+
+        room = max(ncols * 5, cols - (3 * ncols + 1))
+        while sum(widths) > room:
+            widest = max(range(ncols), key=lambda i: widths[i])
+            if widths[widest] <= 5:
+                break
+            widths[widest] -= 1
+
+        def rule(left: str, mid: str, right: str) -> list[Chunk]:
+            s = left + mid.join("─" * (w + 2) for w in widths) + right
+            return [Chunk(s, DIM_STYLE)]
+
+        self._record_line(rule("┌", "┬", "┐"))
+        for r_idx, row_ids in enumerate(all_rows):
+            wrapped_cells: list[list[list[Chunk]]] = []
+            for c_idx in range(ncols):
+                if c_idx < len(row_ids):
+                    uid = row_ids[c_idx]
+                    wrapped_cells.append(
+                        self._wrap_spans(uid, self.doc.units[uid].spans, widths[c_idx])
+                    )
+                else:
+                    wrapped_cells.append([[]])
+            height = max(len(wc) for wc in wrapped_cells)
+            for li in range(height):
+                row_chunks: list[Chunk] = [Chunk("│", DIM_STYLE)]
+                for c_idx in range(ncols):
+                    cell_line = (
+                        wrapped_cells[c_idx][li]
+                        if li < len(wrapped_cells[c_idx])
+                        else []
+                    )
+                    cell_w = sum(display_width(ch.text) for ch in cell_line)
+                    spare = max(0, widths[c_idx] - cell_w)
+                    left_pad = spare // 2 if r_idx == 0 else 0
+                    right_pad = spare - left_pad
+                    row_chunks.append(Chunk(" " * (1 + left_pad), PLAIN))
+                    row_chunks.extend(cell_line)
+                    row_chunks.append(Chunk(" " * (right_pad + 1), PLAIN))
+                    row_chunks.append(Chunk("│", DIM_STYLE))
+                self._record_line(row_chunks)
+            is_last = r_idx == len(all_rows) - 1
+            self._record_line(
+                rule("└", "┴", "┘") if is_last else rule("├", "┼", "┤")
+            )
+
+    def vline_for(self, uid: int, char_offset: int) -> int:
+        rows = self.unit_rows[uid]
+        if not rows:
+            return 0
+        for start, end, vidx in rows:
+            if start <= char_offset < end:
+                return vidx
+        # If offset fell on a dropped wrap space, pick the row right after it.
+        for start, _end, vidx in rows:
+            if start >= char_offset:
+                return vidx
+        return rows[-1][2]
+
+
+# ---------------------------------------------------------------------------
+# Search state
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass(slots=True)
+class Hit:
+    unit_id: int
+    start: int
+    end: int
+    vline: int
+
+
+def find_hits(
+    doc: Document, layout: Layout, query: str
+) -> tuple[list[Hit], dict[int, list[tuple[int, int, int]]]]:
+    if not query:
+        return [], {}
+    exact = query != query.lower()
+    needle = query if exact else _safe_lower(query)
+    nlen = len(needle)
+    hits: list[Hit] = []
+    by_unit: dict[int, list[tuple[int, int, int]]] = {}
+    for unit in doc.units:
+        hay = unit.visible if exact else unit.visible_lower
+        if not hay:
+            continue
+        at = hay.find(needle)
+        if at < 0:
+            continue
+        ulist: list[tuple[int, int, int]] = []
+        while at >= 0:
+            hidx = len(hits)
+            end = at + nlen
+            hits.append(Hit(unit.unit_id, at, end, layout.vline_for(unit.unit_id, at)))
+            ulist.append((at, end, hidx))
+            at = hay.find(needle, end)
+        by_unit[unit.unit_id] = ulist
+    return hits, by_unit
+
+
+# ---------------------------------------------------------------------------
+# Rendering helpers
+# ---------------------------------------------------------------------------
+
+def render_chunk(
+    chunk: Chunk,
+    matches: list[tuple[int, int, int]] | None,
+    current_hit: int,
+) -> str:
+    if not chunk.text:
+        return ""
+    if not matches or chunk.unit_id < 0:
+        a = chunk.style.ansi()
+        return f"{a}{chunk.text}{RESET}" if a else chunk.text
+
+    c_start = chunk.char_start
+    c_end = c_start + len(chunk.text)
+    at = c_start
+    parts: list[str] = []
+    base_ansi = chunk.style.ansi()
+    for m_start, m_end, hidx in matches:
+        if m_end <= at:
+            continue
+        if m_start >= c_end:
+            break
+        s = max(m_start, at)
+        e = min(m_end, c_end)
+        if s > at:
+            seg = chunk.text[at - c_start : s - c_start]
+            parts.append(f"{base_ansi}{seg}{RESET}" if base_ansi else seg)
+        seg = chunk.text[s - c_start : e - c_start]
+        mark = "selected" if hidx == current_hit else "other"
+        parts.append(f"{chunk.style.ansi(mark)}{seg}{RESET}")
+        at = e
+    if at < c_end:
+        seg = chunk.text[at - c_start :]
+        parts.append(f"{base_ansi}{seg}{RESET}" if base_ansi else seg)
+    return "".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Keyboard / paste / mouse decoder
+# ---------------------------------------------------------------------------
+
+class KeyReader:
+    def __init__(self, fd: int, wakeup_fd: int | None = None) -> None:
+        self.fd = fd
+        self.wakeup_fd = wakeup_fd
+        self.buf = bytearray()
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def _read_more(self, timeout: float | None) -> bool:
+        fds = [self.fd] if self.wakeup_fd is None else [self.fd, self.wakeup_fd]
+        while True:
+            try:
+                r, _, _ = select.select(fds, [], [], timeout)
+                if not r:
+                    return False
+                if self.wakeup_fd is not None and self.wakeup_fd in r:
+                    try:
+                        os.read(self.wakeup_fd, 64)
+                    except OSError:
+                        pass
+                    if self.fd not in r:
+                        return False
+                data = os.read(self.fd, 4096)
+                if not data:
+                    return False
+                self.buf.extend(data)
+                return True
+            except InterruptedError:
+                return False
+            except OSError as e:
+                if e.errno == errno.EINTR:
+                    return False
+                raise
+
+    def next_event(self) -> tuple[str, str] | None:
+        """Return (kind, value) or None if interrupted (e.g. SIGWINCH)."""
+        if not self.buf:
+            if not self._read_more(None):
+                return None
+
+        b0 = self.buf[0]
+
+        # Escape sequence or bare Esc
+        if b0 == 0x1B:
+            if len(self.buf) == 1:
+                self._read_more(0.03)
+            if len(self.buf) == 1:
+                del self.buf[0]
+                return ("key", "esc")
+            b1 = self.buf[1]
+            if b1 == ord("["):
+                return self._parse_csi()
+            if b1 == ord("O"):
+                if len(self.buf) < 3:
+                    self._read_more(0.03)
+                if len(self.buf) >= 3:
+                    code = chr(self.buf[2])
+                    del self.buf[:3]
+                    return ("key", {"A": "up", "B": "down", "C": "right", "D": "left",
+                                    "H": "home", "F": "end"}.get(code, "unknown"))
+                del self.buf[:2]
+                return ("key", "esc")
+            # Alt+<char>
+            del self.buf[:2]
+            if b1 == 0x7F or b1 == 0x08:
+                return ("key", "ctrl+backspace")
+            return ("key", f"alt+{chr(b1).lower()}")
+
+        # Control bytes
+        if b0 < 0x20 or b0 == 0x7F:
+            del self.buf[0]
+            ctrl_map = {
+                0x01: "ctrl+a",
+                0x03: "ctrl+c",
+                0x04: "ctrl+d",
+                0x05: "ctrl+e",
+                0x06: "ctrl+f",
+                0x08: "backspace",
+                0x09: "tab",
+                0x0A: "enter",
+                0x0B: "ctrl+k",
+                0x0D: "enter",
+                0x0E: "ctrl+n",
+                0x10: "ctrl+p",
+                0x15: "ctrl+u",
+                0x17: "ctrl+w",
+                0x7F: "backspace",
+            }
+            return ("key", ctrl_map.get(b0, "unknown"))
+
+        # Plain UTF-8 character(s)
+        ch = self._pop_utf8_char()
+        return ("text", ch) if ch else ("key", "unknown")
+
+    def _pop_utf8_char(self) -> str:
+        b0 = self.buf[0]
+        if b0 < 0x80:
+            del self.buf[0]
+            return chr(b0)
+        if (b0 & 0xE0) == 0xC0:
+            need = 2
+        elif (b0 & 0xF0) == 0xE0:
+            need = 3
+        elif (b0 & 0xF8) == 0xF0:
+            need = 4
+        else:
+            del self.buf[0]
+            return ""
+        while len(self.buf) < need:
+            if not self._read_more(0.03):
+                break
+        raw = bytes(self.buf[:need])
+        del self.buf[:need]
+        return raw.decode("utf-8", errors="replace")
+
+    def _parse_csi(self) -> tuple[str, str]:
+        # Wait until a CSI final byte (0x40..0x7E) arrives.
+        while True:
+            for i in range(2, len(self.buf)):
+                if 0x40 <= self.buf[i] <= 0x7E:
+                    seq = bytes(self.buf[2 : i + 1]).decode("ascii", errors="replace")
+                    del self.buf[: i + 1]
+                    return self._decode_csi(seq)
+            if len(self.buf) > 64 or not self._read_more(0.05):
+                del self.buf[:2]
+                return ("key", "esc")
+
+    def _read_bracketed_paste(self) -> tuple[str, str]:
+        end_marker = b"\x1b[201~"
+        while True:
+            idx = self.buf.find(end_marker)
+            if idx >= 0:
+                raw = bytes(self.buf[:idx])
+                del self.buf[: idx + len(end_marker)]
+                text = raw.decode("utf-8", errors="replace")
+                text = re.sub(r"[\r\n]+", " ", text)
+                return ("text", text)
+            if not self._read_more(0.1):
+                raw = bytes(self.buf)
+                self.buf.clear()
+                text = re.sub(r"[\r\n]+", " ", raw.decode("utf-8", errors="replace"))
+                return ("text", text)
+
+    def _decode_csi(self, seq: str) -> tuple[str, str]:
+        if seq == "200~":
+            return self._read_bracketed_paste()
+
+        # SGR mouse: <btn;x;yM or <btn;x;ym
+        if seq.startswith("<") and seq[-1] in ("M", "m"):
+            parts = seq[1:-1].split(";")
+            if len(parts) == 3 and all(p.isdigit() for p in parts):
+                btn, col, row = int(parts[0]), int(parts[1]), int(parts[2])
+                if seq[-1] == "M":
+                    if btn == 64:
+                        return ("mouse", "wheel_up")
+                    if btn == 65:
+                        return ("mouse", "wheel_down")
+                    if btn == 0:
+                        return ("mouse", f"click:{col}:{row}")
+            return ("key", "ignore")
+
+        final = seq[-1]
+        params = seq[:-1]
+
+        # Kitty CSI u: <codepoint>[:...][;<mod>[:...]]u
+        if final == "u":
+            segs = params.split(";")
+            cp_str = segs[0].split(":")[0]
+            mod_str = segs[1].split(":")[0] if len(segs) > 1 else "1"
+            try:
+                cp = int(cp_str)
+                mod = max(1, int(mod_str)) - 1
+            except ValueError:
+                return ("key", "unknown")
+            shift = bool(mod & 1)
+            alt = bool(mod & 2)
+            ctrl = bool(mod & 4)
+            if cp == 27:
+                return ("key", "esc")
+            if cp == 13:
+                return ("key", "shift+enter" if shift else "enter")
+            if cp == 9:
+                return ("key", "tab")
+            if cp in (127, 8):
+                return ("key", "ctrl+backspace" if (ctrl or alt) else "backspace")
+            if ctrl and 32 <= cp < 127:
+                return ("key", f"ctrl+{chr(cp).lower()}")
+            if alt and 32 <= cp < 127:
+                return ("key", f"alt+{chr(cp).lower()}")
+            if not ctrl and not alt and cp >= 32:
+                ch = chr(cp)
+                if shift and len(ch) == 1 and ch.isalpha():
+                    ch = ch.upper()
+                return ("text", ch)
+            return ("key", "unknown")
+
+        # xterm modifyOtherKeys: 27;<mod>;<codepoint>~
+        if final == "~" and params.startswith("27;"):
+            segs = params.split(";")
+            if len(segs) == 3 and all(s.isdigit() for s in segs):
+                mod = max(1, int(segs[1])) - 1
+                cp = int(segs[2])
+                if cp == 13 and (mod & 1):
+                    return ("key", "shift+enter")
+                if cp == 13:
+                    return ("key", "enter")
+                if cp == 27:
+                    return ("key", "esc")
+                if cp == 9:
+                    return ("key", "tab")
+
+        # Standard arrows / nav keys
+        simple = {
+            "A": "up",
+            "B": "down",
+            "C": "right",
+            "D": "left",
+            "H": "home",
+            "F": "end",
+            "Z": "tab",
+            "1~": "home",
+            "3~": "delete",
+            "4~": "end",
+            "5~": "pgup",
+            "6~": "pgdn",
+            "7~": "home",
+            "8~": "end",
+            "1;2A": "shift+up",
+            "1;2B": "shift+down",
+            "1;5C": "ctrl+right",
+            "1;5D": "ctrl+left",
+            "3;5~": "ctrl+delete",
+        }
+        if seq in simple:
+            return ("key", simple[seq])
+        return ("key", "unknown")
+
+
+# ---------------------------------------------------------------------------
+# Interactive TUI
+# ---------------------------------------------------------------------------
+
+class FinderTUI:
+    def __init__(self, doc: Document, title: str = "", initial_query: str = "") -> None:
+        self.doc = doc
+        self.title = title
+        self.query = initial_query
+        self.cursor = len(initial_query)
+        self.tty_fd: int | None = None
+        self.cols, self.rows = self._term_size()
+        self.layout = Layout(doc, self.cols)
+        self.hits: list[Hit] = []
+        self.by_unit: dict[int, list[tuple[int, int, int]]] = {}
+        self.current = -1
+        self.scroll = self._max_scroll()
+        self.pre_search_scroll = self.scroll
+        self.resized = False
+        self.close_col_start = -1
+        if self.query:
+            self._recompute_hits(jump=True)
+
+    def _term_size(self) -> tuple[int, int]:
+        if self.tty_fd is not None:
+            try:
+                sz = os.get_terminal_size(self.tty_fd)
+                return max(20, sz.columns), max(6, sz.lines)
+            except OSError:
+                pass
+        sz = shutil.get_terminal_size(fallback=(100, 30))
+        return max(20, sz.columns), max(6, sz.lines)
+
+    @property
+    def viewport_rows(self) -> int:
+        return max(1, self.rows - 2)
+
+    def _max_scroll(self) -> int:
+        return max(0, len(self.layout.vlines) - self.viewport_rows)
+
+    def _clamp_scroll(self) -> None:
+        self.scroll = max(0, min(self._max_scroll(), self.scroll))
+
+    def _center_line(self, vline_idx: int) -> None:
+        target = vline_idx - self.viewport_rows // 3
+        self.scroll = max(0, min(self._max_scroll(), target))
+
+    def _recompute_hits(self, jump: bool = True) -> None:
+        self.hits, self.by_unit = find_hits(self.doc, self.layout, self.query)
+        if not self.query:
+            self.current = -1
+            self.scroll = self.pre_search_scroll
+            self._clamp_scroll()
+        elif not self.hits:
+            self.current = -1
+        elif jump:
+            self.current = 0
+            self._center_line(self.hits[0].vline)
+        else:
+            self.current = min(self.current, len(self.hits) - 1)
+            if self.current >= 0:
+                self._center_line(self.hits[self.current].vline)
+
+    def _step(self, delta: int) -> None:
+        total = len(self.hits)
+        if total == 0:
+            return
+        if self.current < 0:
+            self.current = 0 if delta > 0 else total - 1
+        else:
+            self.current = (self.current + delta) % total
+        self._center_line(self.hits[self.current].vline)
+
+    def _on_resize(self) -> None:
+        self.resized = False
+        new_cols, new_rows = self._term_size()
+        if (new_cols, new_rows) == (self.cols, self.rows):
+            return
+        old_at_bottom = self.scroll >= self._max_scroll()
+        self.cols, self.rows = new_cols, new_rows
+        self.layout = Layout(self.doc, self.cols)
+        if self.query:
+            old_cur = self.current
+            self.hits, self.by_unit = find_hits(self.doc, self.layout, self.query)
+            if self.hits:
+                self.current = max(0, min(old_cur, len(self.hits) - 1))
+                self._center_line(self.hits[self.current].vline)
+            else:
+                self.current = -1
+        elif old_at_bottom:
+            self.scroll = self._max_scroll()
+        else:
+            self._clamp_scroll()
+
+    def _render(self, fd: int) -> None:
+        cols, rows = self.cols, self.rows
+        vp = self.viewport_rows
+        total_lines = len(self.layout.vlines)
+
+        out: list[str] = ["\x1b[?2026h\x1b[?25l\x1b[H"]
+
+        # 1. Conversation viewport
+        end_row = min(total_lines, self.scroll + vp)
+        for r in range(self.scroll, end_row):
+            chunks = self.layout.vlines[r]
+            if chunks:
+                out.append(
+                    "".join(
+                        render_chunk(
+                            ch,
+                            self.by_unit.get(ch.unit_id) if ch.unit_id >= 0 else None,
+                            self.current,
+                        )
+                        for ch in chunks
+                    )
+                )
+            out.append("\x1b[K\r\n")
+        for _ in range(vp - (end_row - self.scroll)):
+            out.append("\x1b[K\r\n")
+
+        # 2. Separator rule (row rows - 1)
+        max_sc = self._max_scroll()
+        if total_lines <= vp:
+            pos_str = " All "
+        elif self.scroll == 0:
+            pos_str = " Top "
+        elif self.scroll >= max_sc:
+            pos_str = " Bot "
+        else:
+            pct = int(round(100 * self.scroll / max(1, max_sc)))
+            pos_str = f" {pct}% "
+        left_label = f" ✦ {self.title} " if self.title else ""
+        avail_for_title = max(0, cols - len(pos_str) - 4)
+        if left_label and display_width(left_label) > avail_for_title:
+            trimmed, _ = truncate_to_width(left_label, max(0, avail_for_title - 2))
+            left_label = trimmed.rstrip() + "… " if trimmed else ""
+        used_sep = display_width(left_label) + len(pos_str)
+        fill = max(0, cols - used_sep)
+        left_rule = "─" * min(2, fill)
+        mid_rule = "─" * max(0, fill - len(left_rule))
+        out.append(
+            f"{SEP_STYLE.ansi()}{left_rule}{RESET}"
+            f"{DIM}{left_label}{RESET}"
+            f"{SEP_STYLE.ansi()}{mid_rule}{pos_str}{RESET}\x1b[K\r\n"
+        )
+
+        # 3. Find bar (bottom row)
+        prefix = "find: "
+        total_hits = len(self.hits)
+        if not self.query:
+            status_text = "type to search"
+            status_ansi = DIM
+        elif total_hits == 0:
+            status_text = "no matches"
+            status_ansi = FG_ERR
+        else:
+            status_text = f"{self.current + 1}/{total_hits}"
+            status_ansi = f"{BOLD}{FG_YOU}"
+
+        full_hint = " · enter next · shift+enter prev · esc close"
+        short_hint = " · enter next · esc close"
+        close_btn = " ✕"
+        min_query_room = 14
+
+        right_w_full = (
+            1 + len(status_text) + len(full_hint) + display_width(close_btn)
+        )
+        right_w_short = (
+            1 + len(status_text) + len(short_hint) + display_width(close_btn)
+        )
+        if cols - len(prefix) - right_w_full >= min_query_room:
+            hint = full_hint
+            right_w = right_w_full
+        elif cols - len(prefix) - right_w_short >= min_query_room:
+            hint = short_hint
+            right_w = right_w_short
+        else:
+            hint = ""
+            right_w = 1 + len(status_text) + display_width(close_btn)
+
+        query_room = max(4, cols - len(prefix) - right_w)
+        # Keep the cursor visible inside query_room when the query is long.
+        before_cur = self.query[: self.cursor]
+        cur_w = display_width(before_cur)
+        view_start = 0
+        if cur_w >= query_room:
+            # Advance view_start until width(query[view_start:cursor]) <= query_room - 1
+            w = cur_w
+            while view_start < self.cursor and w >= query_room:
+                w -= char_width(self.query[view_start])
+                view_start += 1
+        vis_query, vis_w = truncate_to_width(self.query[view_start:], query_room)
+        cursor_col = len(prefix) + display_width(self.query[view_start : self.cursor]) + 1
+        pad_after = max(1, cols - len(prefix) - vis_w - right_w + 1)
+        self.close_col_start = cols - 1
+
+        out.append(
+            f"{BOLD}{FG_YOU}{prefix}{RESET}{vis_query}"
+            f"{' ' * pad_after}"
+            f"{status_ansi}{status_text}{RESET}"
+            f"{DIM}{hint}{close_btn}{RESET}\x1b[K"
+        )
+
+        # Position cursor in find box and flush atomically.
+        out.append(f"\x1b[{rows};{min(cols, cursor_col)}H\x1b[?25h\x1b[?2026l")
+        payload = "".join(out).encode("utf-8", errors="replace")
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+
+    def _edit_query(self, new_query: str, new_cursor: int) -> None:
+        was_empty = not self.query
+        if was_empty and new_query:
+            self.pre_search_scroll = self.scroll
+        self.query = new_query
+        self.cursor = max(0, min(len(new_query), new_cursor))
+        self._recompute_hits(jump=True)
+
+    def _handle_event(self, kind: str, val: str) -> bool:
+        """Return False to exit."""
+        if kind == "mouse":
+            if val == "wheel_up":
+                self.scroll -= 3
+                self._clamp_scroll()
+            elif val == "wheel_down":
+                self.scroll += 3
+                self._clamp_scroll()
+            elif val.startswith("click:"):
+                _, c_s, r_s = val.split(":")
+                if int(r_s) == self.rows and int(c_s) >= self.close_col_start:
+                    return False
+            return True
+
+        if kind == "text":
+            clean = sanitize_text(val)
+            if clean:
+                q = self.query[: self.cursor] + clean + self.query[self.cursor :]
+                self._edit_query(q, self.cursor + len(clean))
+            return True
+
+        # Keys
+        if val in ("esc", "tab", "ctrl+c", "ctrl+d", "ctrl+f"):
+            return False
+        if val in ("enter", "down", "ctrl+n", "alt+j"):
+            self._step(1)
+        elif val in ("shift+enter", "up", "ctrl+p", "alt+k"):
+            self._step(-1)
+        elif val == "pgup":
+            self.scroll -= max(1, self.viewport_rows - 2)
+            self._clamp_scroll()
+        elif val == "pgdn":
+            self.scroll += max(1, self.viewport_rows - 2)
+            self._clamp_scroll()
+        elif val == "shift+up":
+            self.scroll -= max(1, self.viewport_rows // 2)
+            self._clamp_scroll()
+        elif val == "shift+down":
+            self.scroll += max(1, self.viewport_rows // 2)
+            self._clamp_scroll()
+        elif val == "left":
+            self.cursor = max(0, self.cursor - 1)
+        elif val == "right":
+            self.cursor = min(len(self.query), self.cursor + 1)
+        elif val == "home":
+            if self.query:
+                self.cursor = 0
+            else:
+                self.scroll = 0
+        elif val == "ctrl+a":
+            self.cursor = 0
+        elif val == "end":
+            if self.query:
+                self.cursor = len(self.query)
+            else:
+                self.scroll = self._max_scroll()
+        elif val == "ctrl+e":
+            self.cursor = len(self.query)
+        elif val in ("ctrl+left", "alt+b"):
+            i = self.cursor
+            while i > 0 and self.query[i - 1].isspace():
+                i -= 1
+            while i > 0 and not self.query[i - 1].isspace():
+                i -= 1
+            self.cursor = i
+        elif val in ("ctrl+right", "alt+f"):
+            i = self.cursor
+            n = len(self.query)
+            while i < n and not self.query[i].isspace():
+                i += 1
+            while i < n and self.query[i].isspace():
+                i += 1
+            self.cursor = i
+        elif val == "backspace":
+            if self.cursor > 0:
+                q = self.query[: self.cursor - 1] + self.query[self.cursor :]
+                self._edit_query(q, self.cursor - 1)
+        elif val == "delete":
+            if self.cursor < len(self.query):
+                q = self.query[: self.cursor] + self.query[self.cursor + 1 :]
+                self._edit_query(q, self.cursor)
+        elif val in ("ctrl+w", "ctrl+backspace"):
+            i = self.cursor
+            while i > 0 and self.query[i - 1].isspace():
+                i -= 1
+            while i > 0 and not self.query[i - 1].isspace():
+                i -= 1
+            if i != self.cursor:
+                q = self.query[:i] + self.query[self.cursor :]
+                self._edit_query(q, i)
+        elif val in ("ctrl+delete", "alt+d"):
+            i = self.cursor
+            n = len(self.query)
+            while i < n and self.query[i].isspace():
+                i += 1
+            while i < n and not self.query[i].isspace():
+                i += 1
+            if i != self.cursor:
+                q = self.query[: self.cursor] + self.query[i:]
+                self._edit_query(q, self.cursor)
+        elif val == "ctrl+u":
+            if self.cursor > 0:
+                self._edit_query(self.query[self.cursor :], 0)
+        elif val == "ctrl+k":
+            if self.cursor < len(self.query):
+                self._edit_query(self.query[: self.cursor], self.cursor)
+        return True
+
+    def run(self) -> int:
+        try:
+            tty_fd = os.open("/dev/tty", os.O_RDWR)
+        except OSError:
+            if sys.stdin.isatty():
+                tty_fd = os.dup(sys.stdin.fileno())
+            else:
+                raise
+        self.tty_fd = tty_fd
+        self._on_resize()
+        old_attrs = termios.tcgetattr(tty_fd)
+        prev_winch = signal.getsignal(signal.SIGWINCH)
+        wake_r, wake_w = os.pipe()
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+        prev_wake = signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+
+        def on_winch(_signum: int, _frame: object) -> None:
+            self.resized = True
+
+        signal.signal(signal.SIGWINCH, on_winch)
+        try:
+            tty.setraw(tty_fd)
+            os.write(
+                tty_fd,
+                b"\x1b[?1049h"    # alt screen
+                b"\x1b[?7l"       # disable autowrap so wide tables never shift rows
+                b"\x1b[?2004h"    # bracketed paste
+                b"\x1b[?1000h\x1b[?1006h"  # SGR mouse wheel + click
+                b"\x1b[>1u"       # kitty keyboard protocol (disambiguate)
+                b"\x1b[>4;2m",    # xterm modifyOtherKeys (for tmux extended-keys)
+            )
+            reader = KeyReader(tty_fd, wake_r)
+            self._render(tty_fd)
+            while True:
+                if self.resized:
+                    self._on_resize()
+                    self._render(tty_fd)
+                ev = reader.next_event()
+                if ev is None:
+                    if self.resized:
+                        continue
+                    break
+                if not self._handle_event(*ev):
+                    break
+                if self.resized:
+                    self._on_resize()
+                self._render(tty_fd)
+        finally:
+            try:
+                os.write(
+                    tty_fd,
+                    b"\x1b[>4;0m"
+                    b"\x1b[<u"
+                    b"\x1b[?1006l\x1b[?1000l"
+                    b"\x1b[?2004l"
+                    b"\x1b[?7h"
+                    b"\x1b[?25h"
+                    b"\x1b[?1049l",
+                )
+            except OSError:
+                pass
+            termios.tcsetattr(tty_fd, termios.TCSADRAIN, old_attrs)
+            signal.set_wakeup_fd(prev_wake)
+            signal.signal(signal.SIGWINCH, prev_winch)
+            os.close(wake_r)
+            os.close(wake_w)
+            os.close(tty_fd)
+            self.tty_fd = None
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def resolve_source(argv: list[str]) -> tuple[Path, str, bool, str]:
+    dump = False
+    query = ""
+    mode = ""
+    target = ""
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--dump":
+            dump = True
+            i += 1
+        elif a == "--query" and i + 1 < len(argv):
+            query = argv[i + 1]
+            i += 2
+        elif a in ("--pid", "--pane-pid", "--session", "--file") and i + 1 < len(argv):
+            mode, target = a, argv[i + 1]
+            i += 2
+        else:
+            raise SystemExit(__doc__)
+    if not mode:
+        raise SystemExit(__doc__)
+
+    if mode == "--file":
+        p = Path(target).expanduser()
+        if not p.is_file():
+            raise SystemExit(f"transcript file not found: {p}")
+        return p, p.stem, dump, query
+
+    if mode == "--session":
+        conv_id = target
+    else:
+        pid = int(target)
+        conv_id, saw_agy = find_agy_session(pid)
+        if not conv_id:
+            if saw_agy:
+                raise SystemExit("agy has no active conversation yet")
+            raise SystemExit("no agy running in this pane")
+
+    return transcript_path_for(conv_id), conversation_title(conv_id), dump, query
+
+
+def dump_transcript(doc: Document, query: str) -> int:
+    cols = shutil.get_terminal_size(fallback=(100, 30)).columns
+    layout = Layout(doc, cols)
+    hits, by_unit = find_hits(doc, layout, query)
+    current = 0 if hits else -1
+    use_color = sys.stdout.isatty()
+    for chunks in layout.vlines:
+        if use_color:
+            line = "".join(
+                render_chunk(
+                    ch,
+                    by_unit.get(ch.unit_id) if ch.unit_id >= 0 else None,
+                    current,
+                )
+                for ch in chunks
+            )
+        else:
+            line = "".join(ch.text for ch in chunks)
+        print(line)
+    if query:
+        print(f"\n[{len(hits)} matches for {query!r}]", file=sys.stderr)
+    return 0
+
+
+def main() -> int:
+    path, title, dump, query = resolve_source(sys.argv[1:])
+    messages = load_messages(path)
+    if not messages:
+        raise SystemExit("no messages in this conversation yet")
+    doc = Document(messages)
+    if dump:
+        return dump_transcript(doc, query)
+    return FinderTUI(doc, title=title, initial_query=query).run()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit as e:
+        if isinstance(e.code, str):
+            print(e.code, file=sys.stderr)
+            if sys.stdin.isatty() and sys.stdout.isatty():
+                try:
+                    input("press Enter to close ")
+                except (EOFError, KeyboardInterrupt):
+                    pass
+            sys.exit(1)
+        raise
