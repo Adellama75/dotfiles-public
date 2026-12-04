@@ -1,0 +1,48 @@
+#!/bin/sh
+# Alt-t in kitty (see kitty.conf):
+#   - In a remote ssh/tmux tab (e.g. cumin-shell): passes alt+t through to the
+#     pane so cumin's tmux M-t session popup opens unchanged.
+#   - In a local lavender tab: opens `t` in a kitty overlay over backgrounded
+#     local kitty windows (same UI as cumin's t picker). Pressing Alt-t while
+#     the overlay is open closes it.
+# Run by kitty's remote_control_script, so `kitty @` reaches the right kitty.
+win="--match=state:focused"
+action=$(kitty @ ls "$win" | python3 -c '
+import json, os, sys
+
+data = json.load(sys.stdin)
+for ow in data:
+    ow_id = ow.get("id")
+    for tab in ow.get("tabs", []):
+        for w in tab.get("windows", []):
+            title = w.get("title") or ""
+            if title == "t (backgrounded)":
+                print("close")
+                sys.exit(0)
+            for fp in w.get("foreground_processes", []):
+                cmd = fp.get("cmdline") or []
+                if not cmd:
+                    continue
+                base = os.path.basename(cmd[0])
+                if base == "ssh" or (base == "kitten" and len(cmd) > 1 and cmd[1] == "ssh"):
+                    print("pass")
+                    sys.exit(0)
+            print(f"overlay {ow_id}")
+            sys.exit(0)
+print("pass")
+')
+
+case "$action" in
+    close)
+        kitty @ send-text "$win" q
+        ;;
+    pass)
+        kitty @ send-key "$win" alt+t
+        ;;
+    overlay\ *)
+        ow_id=${action#overlay }
+        kitty @ launch "$win" --type=overlay --title "t (backgrounded)" \
+            --env "T_OVERLAY=1" --env "T_TARGET_OW=$ow_id" \
+            "$HOME/.local/bin/t"
+        ;;
+esac
