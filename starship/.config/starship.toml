@@ -1,6 +1,9 @@
 # Keep starship's leading blank line above each prompt — feels less cramped.
 add_newline = true
 
+# Give git/commands on network mounts (sshfs/SMB) and HPC filesystems headroom.
+command_timeout = 2500
+
 # Show friendly names for HPC login nodes in the prompt.
 [hostname]
 ssh_only = false   # show the host on local shells too, so Lavender is distinct from cumin
