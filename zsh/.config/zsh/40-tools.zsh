@@ -6,7 +6,20 @@ export PATH="$BUN_INSTALL/bin:$PATH"
 [ -f "$HOME/.ghcup/env" ] && . "$HOME/.ghcup/env"      # ghcup-env
 
 # --- starship prompt ---
-(( $+commands[starship] )) && eval "$(starship init zsh)"
+if (( $+commands[starship] )); then
+  eval "$(starship init zsh)"
+  # Skip slow git/language scans on network/FUSE mounts (sshfs, SMB, NFS, rclone).
+  _starship_net_toggle() {
+    if [[ ${PWD:A} == /mnt/* ]] || [[ $(stat -f -c %T . 2>/dev/null) == (fuseblk|smb2|cifs|nfs*) ]]; then
+      export STARSHIP_CONFIG=~/.config/starship-net.toml
+    else
+      unset STARSHIP_CONFIG
+    fi
+  }
+  autoload -Uz add-zsh-hook
+  add-zsh-hook chpwd _starship_net_toggle
+  _starship_net_toggle
+fi
 
 # --- zoxide: smart cd (use `z <partial-dir>` to jump) ---
 (( $+commands[zoxide] )) && eval "$(zoxide init zsh)"

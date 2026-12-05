@@ -1,0 +1,12 @@
+# Fast prompt for network/FUSE mounts (sshfs, SMB/CIFS, NFS): skips git and
+# language scans that stall over high-latency filesystems.
+add_newline = true
+format = "$username$hostname$directory$cmd_duration$jobs$status$line_break$character"
+
+[hostname]
+ssh_only = false
+aliases = { "login8a" = "cosma", "login8b" = "cosma",
+            "login01" = "cirrus", "login02" = "cirrus", "login03" = "cirrus", "login04" = "cirrus" }
+
+[directory]
+truncate_to_repo = false
