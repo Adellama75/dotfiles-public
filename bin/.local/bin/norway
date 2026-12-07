@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+"""Country VPN sandbox commands (norway, netherlands, ireland) via vopono.
+
+Dispatches by argv[0] basename (symlink netherlands/ireland -> norway).
+Runs an interactive shell or command inside an isolated WireGuard network
+namespace (IPv4, IPv6 if configured else disabled, TCP/UDP, DNS, and firewall
+killswitch) without affecting the host (Tailscale, LAN, cumin). In kitty,
+tints the tab with that country's colours until exit.
+
+Usage:
+  norway|netherlands|ireland [options] [--] [command [args...]]
+
+Options:
+  -c, --config PATH   WireGuard .conf file (overrides auto-discovery)
+  -4, --no-ipv6       Disable IPv6 in the sandbox even if the config supports it
+  -v, --verbose       Pass -v to vopono and show its startup output
+  --no-color          Don't change the kitty tab colour
+  -h, --help          Show this help
+"""
+
+import fcntl
+import json
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+
+CONFIG_DIR = Path.home() / ".config/vopono/configs"
+
+
+@dataclass(frozen=True)
+class CountryProfile:
+    name: str
+    label: str
+    env_var: str
+    configs: tuple[str, ...]
+    tab_colors: tuple[str, ...]
+
+
+PROFILES: dict[str, CountryProfile] = {
+    "norway": CountryProfile(
+        name="norway",
+        label="Norway",
+        env_var="NORWAY_VPN_CONFIG",
+        configs=("norway.conf", "surfshark-no.conf", "proton-no-free.conf"),
+        # Norwegian flag: crimson red active, navy blue inactive, white text.
+        tab_colors=(
+            "active_bg=#BA0C2F",
+            "active_fg=#FFFFFF",
+            "inactive_bg=#00205B",
+            "inactive_fg=#FFFFFF",
+        ),
+    ),
+    "netherlands": CountryProfile(
+        name="netherlands",
+        label="Netherlands",
+        env_var="NETHERLANDS_VPN_CONFIG",
+        configs=("netherlands.conf", "surfshark-nl.conf", "proton-nl-free.conf"),
+        # Dutch Oranje active, Dutch flag cobalt blue inactive.
+        tab_colors=(
+            "active_bg=#F37021",
+            "active_fg=#0B0B12",
+            "inactive_bg=#21468B",
+            "inactive_fg=#FFFFFF",
+        ),
+    ),
+    "ireland": CountryProfile(
+        name="ireland",
+        label="Ireland",
+        env_var="IRELAND_VPN_CONFIG",
+        configs=("ireland.conf", "surfshark-ie.conf", "proton-ie.conf"),
+        # Irish emerald green active, deep shamrock green inactive.
+        tab_colors=(
+            "active_bg=#169B62",
+            "active_fg=#0B0B12",
+            "inactive_bg=#0B4F32",
+            "inactive_fg=#FFFFFF",
+        ),
+    ),
+}
+
+TAB_COLORS_RESET = (
+    "active_bg=NONE",
+    "active_fg=NONE",
+    "inactive_bg=NONE",
+    "inactive_fg=NONE",
+)
+
+
+def detect_profile() -> CountryProfile:
+    invoked = Path(sys.argv[0]).name.lower()
+    return PROFILES.get(invoked, PROFILES["norway"])
+
+
+def resolve_config(profile: CountryProfile, explicit: str | None) -> Path | None:
+    if explicit:
+        return Path(explicit).expanduser()
+    env_cfg = os.environ.get(profile.env_var)
+    if env_cfg:
+        return Path(env_cfg).expanduser()
+    for filename in profile.configs:
+        path = CONFIG_DIR / filename
+        if path.is_file():
+            return path
+    return None
+
+
+def config_has_ipv6(path: Path) -> bool:
+    section = ""
+    has_v6_addr = False
+    has_v6_allowed = False
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].split(";", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+            continue
+        if "=" not in line:
+            continue
+        key, val = (p.strip() for p in line.split("=", 1))
+        key_l = key.lower()
+        if section == "interface" and key_l == "address":
+            if any(":" in item for item in val.split(",")):
+                has_v6_addr = True
+        elif section == "peer" and key_l == "allowedips":
+            if any(":" in item for item in val.split(",")):
+                has_v6_allowed = True
+    return has_v6_addr and has_v6_allowed
+
+
+def find_kitten() -> str | None:
+    found = shutil.which("kitten")
+    if found:
+        return found
+    fallback = Path.home() / ".local/bin/kitten"
+    if fallback.is_file() and os.access(fallback, os.X_OK):
+        return str(fallback)
+    return None
+
+
+def set_kitty_tab_color(win_id: str, colors: tuple[str, ...]) -> None:
+    kitten = find_kitten()
+    if not kitten:
+        return
+    try:
+        subprocess.run(
+            [kitten, "@", "set-tab-color", "--match", f"window_id:{win_id}", *colors],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def run_inner() -> int:
+    """Entry point invoked inside the vopono network namespace."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+
+    prog = os.environ.pop("VPN_SANDBOX_PROG", "vpn-sandbox")
+    started_path = os.environ.pop("VPN_SANDBOX_STARTED_FILE", None)
+    tty_path = os.environ.pop("VPN_SANDBOX_STDOUT_TTY", None)
+    fifo_path = os.environ.pop("VPN_SANDBOX_STDOUT_FIFO", None)
+    raw_argv = os.environ.pop("VPN_SANDBOX_EXEC_ARGV", None)
+    raw_restore = os.environ.pop("VPN_SANDBOX_RESTORE_ENV", None)
+
+    if raw_restore:
+        for key, val in json.loads(raw_restore).items():
+            os.environ[key] = val
+
+    if started_path:
+        try:
+            Path(started_path).touch()
+        except OSError:
+            pass
+
+    if tty_path:
+        try:
+            fd = os.open(tty_path, os.O_WRONLY)
+            os.dup2(fd, 1)
+            if fd != 1:
+                os.close(fd)
+        except OSError:
+            pass
+    elif fifo_path:
+        fd = os.open(fifo_path, os.O_WRONLY)
+        os.dup2(fd, 1)
+        if fd != 1:
+            os.close(fd)
+
+    if not raw_argv:
+        print(f"{prog}: internal error: missing VPN_SANDBOX_EXEC_ARGV", file=sys.stderr)
+        return 1
+
+    cmd = json.loads(raw_argv)
+    try:
+        os.execvp(cmd[0], cmd)
+    except FileNotFoundError:
+        print(f"{prog}: {cmd[0]}: command not found", file=sys.stderr)
+        return 127
+    except PermissionError:
+        print(f"{prog}: {cmd[0]}: permission denied", file=sys.stderr)
+        return 126
+    except OSError as exc:
+        print(f"{prog}: {cmd[0]}: {exc.strerror or exc}", file=sys.stderr)
+        return 126
+
+
+def print_help(profile: CountryProfile, config: Path | None) -> None:
+    cfg_desc = str(config) if config else "(none found)"
+    candidates = "\n".join(
+        f"  {i}. ~/.config/vopono/configs/{name}"
+        for i, name in enumerate(profile.configs, start=2)
+    )
+    print(
+        f"""Usage: {profile.name} [options] [--] [command [args...]]
+
+Run an interactive shell (default) or command inside an isolated {profile.label}
+WireGuard network namespace via vopono (IP + DNS + firewall killswitch).
+In kitty, tints the tab with {profile.label} colours until exit.
+
+Options:
+  -c, --config PATH   WireGuard .conf file (overrides auto-discovery)
+  -4, --no-ipv6       Disable IPv6 even if the config supports it
+  -v, --verbose       Show vopono startup/debug output
+  --no-color          Don't change the kitty tab colour
+  -h, --help          Show this help
+
+Config search order (current: {cfg_desc}):
+  1. -c / --config or ${profile.env_var}
+{candidates}"""
+    )
+
+
+def parse_args(prog: str, argv: list[str]) -> tuple[dict, list[str]]:
+    opts: dict = {
+        "config": None,
+        "no_ipv6": False,
+        "verbose": False,
+        "no_color": False,
+        "help": False,
+        "inner": False,
+    }
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            return opts, argv[i + 1 :]
+        if arg == "--_inner":
+            opts["inner"] = True
+            return opts, argv[i + 1 :]
+        if arg in ("-h", "--help"):
+            opts["help"] = True
+            i += 1
+        elif arg in ("-4", "--no-ipv6"):
+            opts["no_ipv6"] = True
+            i += 1
+        elif arg in ("-v", "--verbose"):
+            opts["verbose"] = True
+            i += 1
+        elif arg == "--no-color":
+            opts["no_color"] = True
+            i += 1
+        elif arg in ("-c", "--config"):
+            if i + 1 >= len(argv):
+                print(f"{prog}: {arg} requires a path", file=sys.stderr)
+                sys.exit(2)
+            opts["config"] = argv[i + 1]
+            i += 2
+        elif arg.startswith("--config="):
+            opts["config"] = arg.split("=", 1)[1]
+            i += 1
+        elif arg.startswith("-"):
+            print(f"{prog}: unknown option: {arg} (use -- before command flags)", file=sys.stderr)
+            sys.exit(2)
+        else:
+            return opts, argv[i:]
+    return opts, []
+
+
+def main() -> int:
+    profile = detect_profile()
+    opts, cmd = parse_args(profile.name, sys.argv[1:])
+
+    if opts["inner"]:
+        return run_inner()
+
+    config = resolve_config(profile, opts["config"])
+    if opts["help"]:
+        print_help(profile, config)
+        return 0
+
+    current_sandbox = os.environ.get("VPN_SANDBOX")
+    if current_sandbox:
+        if current_sandbox != profile.name:
+            print(
+                f"{profile.name}: already inside a {current_sandbox} sandbox "
+                f"(exit it first to switch countries)",
+                file=sys.stderr,
+            )
+            return 1
+        if not cmd:
+            print(
+                f"{profile.name}: already inside a {profile.label} sandbox",
+                file=sys.stderr,
+            )
+            return 0
+        try:
+            os.execvp(cmd[0], cmd)
+        except FileNotFoundError:
+            print(f"{profile.name}: {cmd[0]}: command not found", file=sys.stderr)
+            return 127
+        except PermissionError:
+            print(f"{profile.name}: {cmd[0]}: permission denied", file=sys.stderr)
+            return 126
+
+    if not shutil.which("vopono"):
+        print(
+            f"{profile.name}: vopono not found (run locally on lavender, e.g. ctrl+shift+l)",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not config or not config.is_file():
+        if opts["config"] or os.environ.get(profile.env_var):
+            target = str(config)
+        else:
+            expected = " or ".join(str(CONFIG_DIR / c) for c in profile.configs[:2])
+            target = f"drop an {profile.label} WireGuard .conf at {expected}" if profile.label[0] in "AEIOU" else f"drop a {profile.label} WireGuard .conf at {expected}"
+        print(f"{profile.name}: WireGuard config not found ({target})", file=sys.stderr)
+        return 1
+
+    if not cmd:
+        shell = os.environ.get("SHELL") or shutil.which("zsh") or "/bin/sh"
+        cmd = [shell]
+
+    disable_ipv6 = opts["no_ipv6"] or not config_has_ipv6(config)
+
+    vopono_cmd = ["vopono"]
+    if opts["verbose"]:
+        vopono_cmd.append("-v")
+    vopono_cmd += [
+        "exec",
+        "--custom",
+        str(config),
+        "--protocol",
+        "wireguard",
+    ]
+    if disable_ipv6:
+        vopono_cmd.append("--disable-ipv6")
+
+    self_path = os.path.realpath(__file__)
+    vopono_cmd.append(f"{shlex.quote(self_path)} --_inner")
+
+    env = os.environ.copy()
+    env["VPN_SANDBOX"] = profile.name
+    env["VPN_SANDBOX_CONFIG"] = str(config)
+    env["VPN_SANDBOX_PROG"] = profile.name
+    env["VPN_SANDBOX_EXEC_ARGV"] = json.dumps(cmd)
+    # sudo strips/resets these even with SETENV; restore them inside the namespace.
+    restore_keys = ("PATH", "TERMINFO", "LD_LIBRARY_PATH", "PYTHONPATH", "TMPDIR")
+    restore_env = {k: os.environ[k] for k in restore_keys if k in os.environ}
+    env["VPN_SANDBOX_RESTORE_ENV"] = json.dumps(restore_env)
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f"{profile.name}-"))
+    started_file = tmp_dir / "started"
+    env["VPN_SANDBOX_STARTED_FILE"] = str(started_file)
+
+    fifo_rfd: int | None = None
+    fifo_wfd: int | None = None
+    fifo_thread: threading.Thread | None = None
+    vopono_out_chunks: list[bytes] = []
+    vopono_out_thread: threading.Thread | None = None
+    vopono_stdout = None
+
+    if not opts["verbose"]:
+        if sys.stdout.isatty():
+            try:
+                env["VPN_SANDBOX_STDOUT_TTY"] = os.ttyname(1)
+                vopono_stdout = subprocess.PIPE
+            except OSError:
+                vopono_stdout = None
+        else:
+            fifo_path = tmp_dir / "out.fifo"
+            os.mkfifo(fifo_path, 0o600)
+            fifo_rfd = os.open(str(fifo_path), os.O_RDONLY | os.O_NONBLOCK)
+            fifo_wfd = os.open(str(fifo_path), os.O_WRONLY)
+            flags = fcntl.fcntl(fifo_rfd, fcntl.F_GETFL)
+            fcntl.fcntl(fifo_rfd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
+            env["VPN_SANDBOX_STDOUT_FIFO"] = str(fifo_path)
+            vopono_stdout = subprocess.PIPE
+
+            def pump_fifo(fd: int) -> None:
+                try:
+                    while True:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        try:
+                            sys.stdout.buffer.write(chunk)
+                            sys.stdout.buffer.flush()
+                        except BrokenPipeError:
+                            break
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+            fifo_thread = threading.Thread(target=pump_fifo, args=(fifo_rfd,), daemon=True)
+            fifo_thread.start()
+
+    win_id = None if opts["no_color"] else os.environ.get("KITTY_WINDOW_ID")
+    colored = False
+    proc: subprocess.Popen | None = None
+    caught_sig: list[int] = []
+
+    def handle_term(signum: int, _frame: object) -> None:
+        caught_sig.append(signum)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.send_signal(signum)
+            except OSError:
+                pass
+
+    try:
+        if win_id:
+            set_kitty_tab_color(win_id, profile.tab_colors)
+            colored = True
+
+        proc = subprocess.Popen(vopono_cmd, env=env, stdout=vopono_stdout)
+
+        # Ignore SIGINT in the wrapper while waiting so interactive Ctrl-C
+        # goes to the sandboxed child without killing our cleanup/tab restore.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, handle_term)
+        signal.signal(signal.SIGHUP, handle_term)
+
+        if proc.stdout is not None:
+            def drain_vopono(stream) -> None:
+                try:
+                    while True:
+                        data = stream.read(4096)
+                        if not data:
+                            break
+                        vopono_out_chunks.append(data)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+            vopono_out_thread = threading.Thread(
+                target=drain_vopono, args=(proc.stdout,), daemon=True
+            )
+            vopono_out_thread.start()
+
+        rc = proc.wait()
+
+        if vopono_out_thread is not None:
+            vopono_out_thread.join(timeout=1)
+
+        if fifo_wfd is not None:
+            try:
+                os.close(fifo_wfd)
+            except OSError:
+                pass
+            fifo_wfd = None
+        if fifo_thread is not None:
+            fifo_thread.join(timeout=2)
+
+        if not started_file.exists() and rc != 0 and vopono_out_chunks:
+            sys.stderr.buffer.write(b"".join(vopono_out_chunks))
+            sys.stderr.buffer.flush()
+
+        if caught_sig:
+            return 128 + caught_sig[0]
+        return rc
+    finally:
+        if fifo_wfd is not None:
+            try:
+                os.close(fifo_wfd)
+            except OSError:
+                pass
+        if colored and win_id:
+            set_kitty_tab_color(win_id, TAB_COLORS_RESET)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
