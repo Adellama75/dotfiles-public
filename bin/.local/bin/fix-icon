@@ -1,0 +1,1107 @@
+#!/usr/bin/env python3
+"""fix-icon — fix missing or generic dock/launcher icons for open X11 windows on GNOME.
+
+Scans open top-level X11 windows, checks whether GNOME Shell can match each window
+to a valid .desktop entry with a resolvable icon, and either:
+  - patches StartupWMClass= (and broken Icon=) on an existing .desktop entry, or
+  - creates a new .desktop entry in ~/.local/share/applications/ using the window's
+    embedded _NET_WM_ICON (or a custom --icon file).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from PIL import Image
+
+import gi
+
+gi.require_version("Gio", "2.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gio, Gtk  # noqa: E402
+
+USER_APPS_DIR = Path(
+    os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")
+) / "applications"
+USER_ICONS_DIR = Path(
+    os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")
+) / "icons" / "hicolor"
+DESKTOP_DIR = Path.home() / "Desktop"
+
+SKIP_WINDOW_TYPES = {
+    "_NET_WM_WINDOW_TYPE_DESKTOP",
+    "_NET_WM_WINDOW_TYPE_DOCK",
+    "_NET_WM_WINDOW_TYPE_SPLASH",
+    "_NET_WM_WINDOW_TYPE_TOOLBAR",
+    "_NET_WM_WINDOW_TYPE_MENU",
+    "_NET_WM_WINDOW_TYPE_POPUP_MENU",
+    "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
+    "_NET_WM_WINDOW_TYPE_TOOLTIP",
+    "_NET_WM_WINDOW_TYPE_NOTIFICATION",
+    "_NET_WM_WINDOW_TYPE_COMBO",
+    "_NET_WM_WINDOW_TYPE_DND",
+}
+
+GENERIC_INTERPRETERS = {
+    "java",
+    "javaw",
+    "python",
+    "python3",
+    "node",
+    "nodejs",
+    "electron",
+    "bash",
+    "sh",
+    "dash",
+    "zsh",
+    "env",
+    "dotnet",
+    "mono",
+    "wine",
+    "wine64",
+    "wine-preloader",
+    "wine64-preloader",
+    "wineserver",
+    "ruby",
+    "perl",
+    "gjs",
+    "gjs-console",
+    "flatpak",
+    "snap",
+    "steam",
+}
+
+GENERIC_DIR_PREFIXES = {
+    "/",
+    "/usr",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/lib",
+    "/usr/lib64",
+    "/usr/libexec",
+    "/usr/local",
+    "/usr/local/bin",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/etc",
+    "/tmp",
+    "/var",
+    "/var/tmp",
+    "/opt",
+    "/snap",
+    str(Path.home()),
+    str(Path.home() / ".local"),
+    str(Path.home() / ".local" / "bin"),
+    str(Path.home() / ".local" / "opt"),
+    str(Path.home() / ".local" / "share"),
+    str(Path.home() / "Applications"),
+    str(Path.home() / "Downloads"),
+    str(Path.home() / "dev"),
+}
+
+HICOLOR_SIZES = (16, 22, 24, 32, 48, 64, 72, 96, 128, 192, 256, 512)
+
+
+@dataclass
+class DesktopEntry:
+    desktop_id: str
+    path: Path
+    name: str = ""
+    exec_raw: str = ""
+    exec_bin: str = ""
+    exec_real: str = ""
+    icon: str = ""
+    startup_wm_class: str = ""
+    no_display: bool = False
+    hidden: bool = False
+    steam_app_id: str = ""
+
+    @property
+    def stem(self) -> str:
+        return self.desktop_id[:-8] if self.desktop_id.endswith(".desktop") else self.desktop_id
+
+
+@dataclass
+class WindowInfo:
+    wid: str
+    wm_instance: str = ""
+    wm_class: str = ""
+    title: str = ""
+    gtk_app_id: str = ""
+    kde_desktop: str = ""
+    pid: int | None = None
+    window_types: list[str] = field(default_factory=list)
+    exe: str = ""
+    cmdline: list[str] = field(default_factory=list)
+    environ: dict[str, str] = field(default_factory=dict)
+    cgroup: str = ""
+
+    @property
+    def canonical_wm_class(self) -> str:
+        return self.wm_class or self.wm_instance
+
+    @property
+    def steam_app_id(self) -> str:
+        for k in ("SteamAppId", "SteamGameId", "STEAM_COMPAT_APP_ID"):
+            v = self.environ.get(k, "").strip()
+            if v and v.isdigit() and v != "0":
+                return v
+        return ""
+
+    @property
+    def appimage(self) -> str:
+        return self.environ.get("APPIMAGE", "").strip()
+
+    @property
+    def flatpak_id(self) -> str:
+        if self.environ.get("FLATPAK_ID"):
+            return self.environ["FLATPAK_ID"].strip()
+        m = re.search(r"app-flatpak-([A-Za-z0-9._-]+)-\d+\.scope", self.cgroup)
+        return m.group(1) if m else ""
+
+    @property
+    def snap_name(self) -> str:
+        return self.environ.get("SNAP_NAME", "").strip()
+
+
+def run_cmd(cmd: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    if not env.get("DISPLAY"):
+        env["DISPLAY"] = ":0"
+    return subprocess.run(cmd, capture_output=True, text=True, env=env, check=check)
+
+
+def parse_xprop_quoted_strings(rhs: str) -> list[str]:
+    """Parse X11 xprop string list like '\"IBKR Desktop\", \"IBKR Desktop\"'."""
+    out: list[str] = []
+    i = 0
+    n = len(rhs)
+    while i < n:
+        if rhs[i] == '"':
+            i += 1
+            buf: list[str] = []
+            while i < n:
+                ch = rhs[i]
+                if ch == "\\" and i + 1 < n:
+                    buf.append(rhs[i + 1])
+                    i += 2
+                elif ch == '"':
+                    i += 1
+                    break
+                else:
+                    buf.append(ch)
+                    i += 1
+            out.append("".join(buf))
+        else:
+            i += 1
+    return out
+
+
+def inspect_window(wid: str) -> WindowInfo:
+    win = WindowInfo(wid=wid)
+    proc = run_cmd(
+        [
+            "xprop",
+            "-id",
+            wid,
+            "WM_CLASS",
+            "_GTK_APPLICATION_ID",
+            "_KDE_NET_WM_DESKTOP_FILE",
+            "_NET_WM_NAME",
+            "WM_NAME",
+            "_NET_WM_WINDOW_TYPE",
+            "_NET_WM_PID",
+        ]
+    )
+    if proc.returncode != 0:
+        return win
+
+    wm_name_fallback = ""
+    for line in proc.stdout.splitlines():
+        if " = " not in line:
+            continue
+        lhs, rhs = line.split(" = ", 1)
+        prop = lhs.split("(", 1)[0].strip()
+        rhs = rhs.strip()
+        if prop == "WM_CLASS":
+            parts = parse_xprop_quoted_strings(rhs)
+            if len(parts) >= 1:
+                win.wm_instance = parts[0]
+            if len(parts) >= 2:
+                win.wm_class = parts[1]
+        elif prop == "_GTK_APPLICATION_ID":
+            parts = parse_xprop_quoted_strings(rhs)
+            if parts:
+                win.gtk_app_id = parts[0]
+        elif prop == "_KDE_NET_WM_DESKTOP_FILE":
+            parts = parse_xprop_quoted_strings(rhs)
+            if parts:
+                win.kde_desktop = parts[0]
+        elif prop == "_NET_WM_NAME":
+            parts = parse_xprop_quoted_strings(rhs)
+            if parts:
+                win.title = parts[0]
+        elif prop == "WM_NAME":
+            parts = parse_xprop_quoted_strings(rhs)
+            if parts:
+                wm_name_fallback = parts[0]
+        elif prop == "_NET_WM_WINDOW_TYPE":
+            win.window_types = [t.strip() for t in rhs.split(",") if t.strip()]
+        elif prop == "_NET_WM_PID":
+            m = re.search(r"\d+", rhs)
+            if m:
+                win.pid = int(m.group(0))
+
+    if not win.title:
+        win.title = wm_name_fallback
+
+    if win.pid and win.pid > 2:
+        proc_dir = Path(f"/proc/{win.pid}")
+        try:
+            win.exe = os.path.realpath(proc_dir / "exe")
+        except OSError:
+            pass
+        try:
+            raw = (proc_dir / "cmdline").read_bytes()
+            win.cmdline = [
+                part.decode("utf-8", errors="replace")
+                for part in raw.split(b"\0")
+                if part
+            ]
+        except OSError:
+            pass
+        try:
+            raw_env = (proc_dir / "environ").read_bytes()
+            for item in raw_env.split(b"\0"):
+                if b"=" in item:
+                    k, v = item.split(b"=", 1)
+                    win.environ[k.decode("utf-8", errors="replace")] = v.decode(
+                        "utf-8", errors="replace"
+                    )
+        except OSError:
+            pass
+        try:
+            win.cgroup = (proc_dir / "cgroup").read_text(errors="replace")
+        except OSError:
+            pass
+
+    return win
+
+
+def get_open_windows() -> list[WindowInfo]:
+    proc = run_cmd(["xprop", "-root", "_NET_CLIENT_LIST"])
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"xprop failed (are you on X11?): {proc.stderr.strip() or proc.stdout.strip()}"
+        )
+    wids = re.findall(r"0x[0-9a-fA-F]+", proc.stdout)
+    windows: list[WindowInfo] = []
+    for wid in wids:
+        win = inspect_window(wid)
+        # Skip desktop/dock/splash/etc. windows unless also marked NORMAL.
+        if win.window_types and "_NET_WM_WINDOW_TYPE_NORMAL" not in win.window_types:
+            if any(t in SKIP_WINDOW_TYPES for t in win.window_types):
+                continue
+        if not (win.wm_class or win.wm_instance or win.title):
+            continue
+        windows.append(win)
+    return windows
+
+
+def xdg_application_dirs() -> list[Path]:
+    dirs: list[Path] = [USER_APPS_DIR]
+    raw_dirs = os.environ.get(
+        "XDG_DATA_DIRS",
+        f"{Path.home()}/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/usr/local/share:/usr/share:/var/lib/snapd/desktop",
+    )
+    for d in raw_dirs.split(":"):
+        if d:
+            p = Path(d) / "applications"
+            if p not in dirs:
+                dirs.append(p)
+    # Ensure flatpak and snap dirs are always included even if XDG_DATA_DIRS is minimal.
+    for extra in (
+        Path.home() / ".local/share/flatpak/exports/share/applications",
+        Path("/var/lib/flatpak/exports/share/applications"),
+        Path("/usr/local/share/applications"),
+        Path("/usr/share/applications"),
+        Path("/var/lib/snapd/desktop/applications"),
+    ):
+        if extra not in dirs:
+            dirs.append(extra)
+    return [d for d in dirs if d.is_dir()]
+
+
+def parse_desktop_file(path: Path) -> DesktopEntry | None:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+    in_main = False
+    kv: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            if in_main:
+                break
+            in_main = line == "[Desktop Entry]"
+            continue
+        if in_main and "=" in line:
+            k, v = line.split("=", 1)
+            k = k.strip()
+            if k not in kv:
+                kv[k] = v.strip()
+
+    if not kv or kv.get("Type", "Application") != "Application":
+        return None
+
+    exec_raw = kv.get("Exec", "")
+    exec_bin = ""
+    exec_real = ""
+    if exec_raw:
+        try:
+            tokens = shlex.split(exec_raw)
+        except ValueError:
+            tokens = exec_raw.split()
+        # Skip leading `env KEY=VAL ...`
+        idx = 0
+        if tokens and Path(tokens[0]).name == "env":
+            idx = 1
+            while idx < len(tokens) and ("=" in tokens[idx] or tokens[idx].startswith("-")):
+                idx += 1
+        if idx < len(tokens):
+            exec_bin = tokens[idx]
+            resolved = shutil.which(exec_bin) if "/" not in exec_bin else exec_bin
+            if resolved and os.path.exists(resolved):
+                exec_real = os.path.realpath(resolved)
+            else:
+                exec_real = exec_bin
+
+    steam_id = ""
+    m = re.search(r"steam://rungameid/(\d+)", exec_raw)
+    if m:
+        steam_id = m.group(1)
+    elif kv.get("Icon", "").startswith("steam_icon_"):
+        cand = kv["Icon"].removeprefix("steam_icon_")
+        if cand.isdigit():
+            steam_id = cand
+
+    return DesktopEntry(
+        desktop_id=path.name,
+        path=path,
+        name=kv.get("Name", ""),
+        exec_raw=exec_raw,
+        exec_bin=exec_bin,
+        exec_real=exec_real,
+        icon=kv.get("Icon", ""),
+        startup_wm_class=kv.get("StartupWMClass", ""),
+        no_display=kv.get("NoDisplay", "").lower() == "true",
+        hidden=kv.get("Hidden", "").lower() == "true",
+        steam_app_id=steam_id,
+    )
+
+
+def load_desktop_entries() -> dict[str, DesktopEntry]:
+    entries: dict[str, DesktopEntry] = {}
+    for app_dir in xdg_application_dirs():
+        try:
+            files = sorted(app_dir.glob("*.desktop"))
+        except OSError:
+            continue
+        for f in files:
+            if f.name in entries:
+                continue  # Higher-priority XDG dir wins.
+            entry = parse_desktop_file(f)
+            if entry and not entry.hidden:
+                entries[f.name] = entry
+    return entries
+
+
+_ICON_THEME: Gtk.IconTheme | None = None
+
+
+def icon_resolves(icon_value: str) -> bool:
+    if not icon_value:
+        return False
+    if os.path.isabs(icon_value):
+        return os.path.isfile(icon_value)
+    global _ICON_THEME
+    if _ICON_THEME is None:
+        Gtk.init([])
+        _ICON_THEME = Gtk.IconTheme.get_default()
+    if _ICON_THEME.has_icon(icon_value):
+        return True
+    # Also check common fallback locations (pixmaps / user hicolor if cache is stale).
+    for ext in ("", ".png", ".svg", ".xpm"):
+        if (Path("/usr/share/pixmaps") / f"{icon_value}{ext}").is_file():
+            return True
+    if USER_ICONS_DIR.is_dir():
+        for ext in (".png", ".svg"):
+            if any(USER_ICONS_DIR.glob(f"*/apps/{icon_value}{ext}")):
+                return True
+    return False
+
+
+def match_gnome_shell(
+    win: WindowInfo, entries: dict[str, DesktopEntry]
+) -> tuple[DesktopEntry | None, str]:
+    """Mirror GNOME Shell's window-to-.desktop matching rules."""
+    visible = [e for e in entries.values() if not e.no_display]
+    by_id_lower = {e.desktop_id.lower(): e for e in visible}
+    by_stem_lower = {e.stem.lower(): e for e in visible}
+
+    # 1. _GTK_APPLICATION_ID
+    if win.gtk_app_id:
+        e = by_id_lower.get(f"{win.gtk_app_id.lower()}.desktop")
+        if e:
+            return e, f"_GTK_APPLICATION_ID={win.gtk_app_id}"
+
+    # 2. Flatpak / Snap sandbox ID
+    if win.flatpak_id:
+        e = by_id_lower.get(f"{win.flatpak_id.lower()}.desktop")
+        if e:
+            return e, f"FLATPAK_ID={win.flatpak_id}"
+
+    # 3. WM_CLASS (res_class first, then res_name / instance)
+    wm_candidates = [c for c in (win.wm_class, win.wm_instance) if c]
+    for cand in wm_candidates:
+        cand_l = cand.lower()
+        # 3a. StartupWMClass (case-insensitive)
+        for e in visible:
+            if e.startup_wm_class and e.startup_wm_class.lower() == cand_l:
+                return e, f"StartupWMClass={e.startup_wm_class}"
+        # 3b. Direct desktop stem match
+        if cand_l in by_stem_lower:
+            return by_stem_lower[cand_l], f"desktop-id={by_stem_lower[cand_l].desktop_id}"
+        # 3c. Normalized / gnome-prefixed / reverse-DNS suffix match
+        norm = re.sub(r"[\s_]+", "-", cand_l)
+        for variant in (norm, f"gnome-{norm}", f"org.gnome.{norm}"):
+            if variant in by_stem_lower:
+                return by_stem_lower[variant], f"desktop-id={by_stem_lower[variant].desktop_id}"
+        for e in visible:
+            stem_l = e.stem.lower()
+            if "." in stem_l and stem_l.rsplit(".", 1)[-1] == cand_l:
+                return e, f"desktop-id={e.desktop_id}"
+            if "_" in stem_l and stem_l.split("_", 1)[0] == cand_l:
+                return e, f"snap-id={e.desktop_id}"
+
+    return None, ""
+
+
+def extract_app_roots(paths: list[str]) -> set[str]:
+    """Extract distinctive application root directories from command paths."""
+    roots: set[str] = set()
+    home = str(Path.home())
+    for raw in paths:
+        # Handle classpath / -Dkey=/path/to/thing
+        for candidate in re.split(r"[:=,]", raw):
+            candidate = candidate.strip().strip('"').strip("'")
+            if not candidate.startswith("/"):
+                continue
+            p = Path(candidate)
+            parts = p.parts
+            if len(parts) < 3:
+                continue
+            # Walk directories (excluding filename component) to find app root dirs.
+            dir_parts = parts[:-1] if p.suffix or not p.is_dir() else parts
+            for depth in range(2, len(dir_parts) + 1):
+                sub = str(Path(*dir_parts[:depth]))
+                if sub in GENERIC_DIR_PREFIXES:
+                    continue
+                if dir_parts[depth - 1] in (
+                    "bin",
+                    "lib",
+                    "lib64",
+                    "jre",
+                    "jbr",
+                    "share",
+                    "resources",
+                    ".install4j",
+                ):
+                    break
+                if sub.startswith(home + "/") or sub.startswith("/opt/"):
+                    roots.add(sub)
+    return roots
+
+
+def slugify(text: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9]+", "-", text.strip().lower()).strip("-")
+    return s or "custom-app"
+
+
+def find_candidate_desktop(
+    win: WindowInfo, entries: dict[str, DesktopEntry]
+) -> tuple[DesktopEntry | None, int, str]:
+    """Find the best existing .desktop entry for an unmatched window."""
+    visible = [e for e in entries.values() if not e.no_display]
+    win_roots = extract_app_roots(([win.exe] if win.exe else []) + win.cmdline)
+    exe_name = Path(win.exe).name.lower() if win.exe else ""
+    appimage_real = os.path.realpath(win.appimage) if win.appimage and os.path.exists(win.appimage) else win.appimage
+
+    wm_names = {c.lower() for c in (win.wm_class, win.wm_instance) if c}
+    wm_slugs = {slugify(c) for c in wm_names}
+    title_clean = re.split(r"\s+[—–-]\s+", win.title, maxsplit=1)[0].strip().lower() if win.title else ""
+
+    best: tuple[int, int, DesktopEntry, str] | None = None
+
+    for e in visible:
+        score = 0
+        reason = ""
+
+        # 1. Steam AppID
+        if win.steam_app_id and e.steam_app_id == win.steam_app_id:
+            score = 100
+            reason = f"SteamAppId={win.steam_app_id}"
+
+        # 2. AppImage exact match
+        elif appimage_real and e.exec_real and os.path.realpath(e.exec_real) == appimage_real:
+            score = 95
+            reason = f"APPIMAGE={Path(appimage_real).name}"
+
+        # 3. Direct non-generic executable match
+        elif (
+            win.exe
+            and exe_name not in GENERIC_INTERPRETERS
+            and e.exec_real
+            and e.exec_real == win.exe
+        ):
+            score = 90
+            reason = f"Exec={win.exe}"
+
+        # 4. Shared app root directory (handles install4j / Java / Electron / JetBrains / tarballs)
+        elif win_roots and e.exec_real and os.path.isabs(e.exec_real):
+            entry_roots = extract_app_roots([e.exec_real, e.icon])
+            shared = win_roots & entry_roots
+            if shared:
+                root = sorted(shared, key=len, reverse=True)[0]
+                score = 85
+                reason = f"shared app dir {root}"
+
+        # 5. Exact Name match
+        if score < 75 and e.name:
+            name_l = e.name.lower()
+            if name_l in wm_names or (title_clean and name_l == title_clean):
+                score = 75
+                reason = f"Name={e.name!r}"
+            elif slugify(e.name) in wm_slugs:
+                score = 65
+                reason = f"Name~={e.name!r}"
+
+        if score >= 65:
+            is_user_dir = 1 if e.path.parent == USER_APPS_DIR else 0
+            cand_tuple = (score, is_user_dir, e, reason)
+            if best is None or (cand_tuple[0], cand_tuple[1]) > (best[0], best[1]):
+                best = cand_tuple
+
+    if best is None:
+        return None, 0, ""
+    return best[2], best[0], best[3]
+
+
+def extract_net_wm_icon(wid: str) -> Image.Image | None:
+    """Extract the highest-resolution RGBA icon from X11 _NET_WM_ICON."""
+    proc = run_cmd(["xprop", "-id", wid, "-len", "2097152", "-notype", "32c", "_NET_WM_ICON"])
+    if proc.returncode != 0 or " = " not in proc.stdout or "not found" in proc.stdout:
+        return None
+    rhs = proc.stdout.split(" = ", 1)[1]
+    nums = [int(x) for x in re.findall(r"\d+", rhs)]
+    best_img: Image.Image | None = None
+    best_area = 0
+    i = 0
+    n = len(nums)
+    while i + 2 <= n:
+        w, h = nums[i], nums[i + 1]
+        if w <= 0 or h <= 0 or w > 1024 or h > 1024 or i + 2 + w * h > n:
+            break
+        area = w * h
+        if area > best_area:
+            pixels = nums[i + 2 : i + 2 + area]
+            # Check icon isn't completely transparent.
+            if any((p >> 24) > 0 for p in pixels):
+                img = Image.new("RGBA", (w, h))
+                img.putdata(
+                    [((p >> 16) & 255, (p >> 8) & 255, p & 255, (p >> 24) & 255) for p in pixels]
+                )
+                best_img = img
+                best_area = area
+        i += 2 + area
+    return best_img
+
+
+def install_icon_image(img: Image.Image, slug: str, *, dry_run: bool) -> str:
+    """Save an RGBA PIL Image into ~/.local/share/icons/hicolor and return the icon name."""
+    w, h = img.size
+    if w == h and w in HICOLOR_SIZES:
+        bucket = w
+        out_img = img
+    else:
+        # Snap to nearest standard hicolor size without upscaling excessively.
+        side = max(w, h)
+        bucket = min(HICOLOR_SIZES, key=lambda s: abs(s - side))
+        if bucket < 48 and side >= 48:
+            bucket = 48
+        out_img = img.resize((bucket, bucket), Image.Resampling.LANCZOS)
+
+    dest = USER_ICONS_DIR / f"{bucket}x{bucket}" / "apps" / f"{slug}.png"
+    if not dry_run:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        out_img.save(dest)
+    return slug
+
+
+def install_custom_icon(icon_path: Path, slug: str, *, dry_run: bool) -> str:
+    if not icon_path.is_file():
+        raise FileNotFoundError(f"Icon file not found: {icon_path}")
+    suffix = icon_path.suffix.lower()
+    if suffix == ".svg":
+        dest = USER_ICONS_DIR / "scalable" / "apps" / f"{slug}.svg"
+        if not dry_run:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(icon_path, dest)
+        return slug
+    img = Image.open(icon_path).convert("RGBA")
+    return install_icon_image(img, slug, dry_run=dry_run)
+
+
+def find_icon_in_app_dir(win: WindowInfo) -> Path | None:
+    roots = extract_app_roots(([win.exe] if win.exe else []) + win.cmdline)
+    if not roots:
+        return None
+    slug = slugify(win.canonical_wm_class or win.title)
+    candidates: list[tuple[int, Path]] = []
+    for root_str in roots:
+        root = Path(root_str)
+        if not root.is_dir():
+            continue
+        for p in root.rglob("*"):
+            if len(p.relative_to(root).parts) > 3:
+                continue
+            if not p.is_file() or p.suffix.lower() not in (".svg", ".png"):
+                continue
+            stem_l = p.stem.lower()
+            if any(bad in stem_l for bad in ("uninstall", "updater", "restarter", "splash")):
+                continue
+            score = 0
+            if slug in stem_l or stem_l in slug:
+                score += 50
+            if p.suffix.lower() == ".svg":
+                score += 20
+            if "icon" in str(p).lower() or ".install4j" in str(p):
+                score += 10
+            if score >= 30:
+                candidates.append((score, p))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda t: t[0], reverse=True)
+    return candidates[0][1]
+
+
+def patch_desktop_file_keys(path: Path, updates: dict[str, str], *, dry_run: bool) -> bool:
+    """Update or insert keys in the [Desktop Entry] section, preserving everything else."""
+    original = path.read_text(encoding="utf-8", errors="replace")
+    lines = original.splitlines(keepends=True)
+
+    in_main = False
+    main_end_idx = len(lines)
+    replaced: set[str] = set()
+    new_lines: list[str] = []
+
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_main:
+                main_end_idx = len(new_lines)
+                in_main = False
+            elif stripped == "[Desktop Entry]":
+                in_main = True
+            new_lines.append(line)
+            continue
+
+        if in_main and "=" in stripped and not stripped.startswith("#"):
+            k = stripped.split("=", 1)[0].strip()
+            if k in updates:
+                if k not in replaced:
+                    new_lines.append(f"{k}={updates[k]}\n")
+                    replaced.add(k)
+                continue
+        new_lines.append(line)
+
+    if in_main:
+        main_end_idx = len(new_lines)
+
+    missing = [f"{k}={v}\n" for k, v in updates.items() if k not in replaced]
+    if missing:
+        # Insert just before any trailing blank lines ahead of the next section.
+        insert_at = main_end_idx
+        while insert_at > 0 and new_lines[insert_at - 1].strip() == "":
+            insert_at -= 1
+        if insert_at > 0 and not new_lines[insert_at - 1].endswith("\n"):
+            new_lines[insert_at - 1] += "\n"
+        new_lines[insert_at:insert_at] = missing
+
+    updated = "".join(new_lines)
+    if updated == original:
+        return False
+
+    if not dry_run:
+        path.write_text(updated, encoding="utf-8")
+    return True
+
+
+def sync_matching_desktop_shortcuts(
+    entry: DesktopEntry, updates: dict[str, str], *, dry_run: bool
+) -> list[Path]:
+    """Also patch matching ~/Desktop/*.desktop files so desktop shortcuts stay in sync."""
+    touched: list[Path] = []
+    if not DESKTOP_DIR.is_dir():
+        return touched
+    for f in sorted(DESKTOP_DIR.glob("*.desktop")):
+        de = parse_desktop_file(f)
+        if not de:
+            continue
+        same = (
+            (entry.steam_app_id and de.steam_app_id == entry.steam_app_id)
+            or (entry.exec_real and de.exec_real == entry.exec_real)
+            or (entry.name and de.name == entry.name)
+        )
+        if same:
+            if patch_desktop_file_keys(f, updates, dry_run=dry_run):
+                touched.append(f)
+    return touched
+
+
+def build_exec_for_window(win: WindowInfo) -> str | None:
+    if win.appimage and os.path.exists(win.appimage):
+        return shlex.quote(win.appimage)
+    if win.steam_app_id:
+        return f"steam steam://rungameid/{win.steam_app_id}"
+    if win.exe and Path(win.exe).name.lower() not in GENERIC_INTERPRETERS:
+        return shlex.quote(win.exe)
+    if win.cmdline:
+        # Only safe if a concrete script/app path is present in argv[1:].
+        for arg in win.cmdline[1:]:
+            if not arg.startswith("-") and os.path.exists(arg):
+                return " ".join(shlex.quote(a) for a in win.cmdline)
+    return None
+
+
+def pin_desktop_id(desktop_id: str, *, dry_run: bool) -> bool:
+    settings = Gio.Settings.new("org.gnome.shell")
+    favs = list(settings.get_strv("favorite-apps"))
+    if desktop_id in favs:
+        return False
+    if not dry_run:
+        favs.append(desktop_id)
+        settings.set_strv("favorite-apps", favs)
+        Gio.Settings.sync()
+    return True
+
+
+def trust_desktop_shortcuts(*, dry_run: bool) -> list[Path]:
+    trusted_now: list[Path] = []
+    if not DESKTOP_DIR.is_dir():
+        return trusted_now
+    for f in sorted(DESKTOP_DIR.glob("*.desktop")):
+        info_proc = run_cmd(["gio", "info", "-a", "metadata::trusted,access::can-execute", str(f)])
+        is_trusted = "metadata::trusted: true" in info_proc.stdout
+        can_exec = "access::can-execute: TRUE" in info_proc.stdout
+        if not (is_trusted and can_exec):
+            if not dry_run:
+                os.chmod(f, os.stat(f).st_mode | 0o100)
+                run_cmd(["gio", "set", str(f), "metadata::trusted", "true"], check=True)
+            trusted_now.append(f)
+    return trusted_now
+
+
+def refresh_desktop_caches(*, icons_changed: bool, dry_run: bool) -> None:
+    if dry_run:
+        return
+    if shutil.which("update-desktop-database"):
+        run_cmd(["update-desktop-database", str(USER_APPS_DIR)])
+    if icons_changed and shutil.which("gtk-update-icon-cache") and (USER_ICONS_DIR / "index.theme").is_file():
+        run_cmd(["gtk-update-icon-cache", "-f", "-t", str(USER_ICONS_DIR)])
+
+
+def pick_window_with_mouse() -> WindowInfo:
+    if not shutil.which("xdotool"):
+        raise RuntimeError("--pick requires xdotool (not found in PATH)")
+    print("Click the window you want to fix...", file=sys.stderr)
+    proc = run_cmd(["xdotool", "selectwindow"])
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError("Window selection cancelled.")
+    wid = hex(int(proc.stdout.strip()))
+    return inspect_window(wid)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="fix-icon",
+        description="Fix missing or generic dock/launcher icons for open X11 windows on GNOME.",
+    )
+    parser.add_argument(
+        "filter",
+        nargs="?",
+        help="Only inspect windows whose title, WM_CLASS, or command contains this text",
+    )
+    parser.add_argument(
+        "-l", "--list", action="store_true", help="List open windows and their icon/launcher status"
+    )
+    parser.add_argument(
+        "-n", "--dry-run", action="store_true", help="Show planned changes without modifying files"
+    )
+    parser.add_argument(
+        "-p", "--pick", action="store_true", help="Click a window on screen to target it directly"
+    )
+    parser.add_argument(
+        "-i", "--icon", type=Path, help="Use a custom PNG/SVG icon file for the target window"
+    )
+    parser.add_argument(
+        "--desktop", type=Path, help="Bind the target window to a specific .desktop file"
+    )
+    parser.add_argument("--name", help="Display Name= to use if creating a new .desktop file")
+    parser.add_argument(
+        "--pin", action="store_true", help="Pin fixed app(s) to the GNOME dock (favorite-apps)"
+    )
+    parser.add_argument(
+        "--trust-desktop",
+        action="store_true",
+        help="Mark untrusted ~/Desktop/*.desktop shortcuts as trusted ('Allow Launching')",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Fix even if the window already matches a .desktop entry",
+    )
+    args = parser.parse_args()
+
+    if args.trust_desktop:
+        trusted = trust_desktop_shortcuts(dry_run=args.dry_run)
+        prefix = "[dry-run] Would trust" if args.dry_run else "Trusted"
+        if trusted:
+            for p in trusted:
+                print(f"{prefix}: {p}")
+        else:
+            print("All ~/Desktop/*.desktop shortcuts are already trusted.")
+        if not (args.pick or args.filter or args.list or args.icon or args.desktop or args.force):
+            return 0
+
+    entries = load_desktop_entries()
+
+    if args.pick:
+        windows = [pick_window_with_mouse()]
+    else:
+        windows = get_open_windows()
+        if args.filter:
+            q = args.filter.lower()
+            windows = [
+                w
+                for w in windows
+                if q in w.title.lower()
+                or q in w.wm_class.lower()
+                or q in w.wm_instance.lower()
+                or q in w.exe.lower()
+                or q in " ".join(w.cmdline).lower()
+            ]
+            if not windows:
+                print(f"No open windows matching {args.filter!r}.", file=sys.stderr)
+                return 1
+
+    if args.list:
+        for w in windows:
+            matched, how = match_gnome_shell(w, entries)
+            if matched:
+                ok_icon = icon_resolves(matched.icon)
+                status = "OK" if ok_icon else "BROKEN-ICON"
+                detail = f"{matched.desktop_id} ({how}, Icon={matched.icon or '<none>'})"
+            else:
+                cand, score, why = find_candidate_desktop(w, entries)
+                status = "UNMATCHED"
+                detail = (
+                    f"candidate: {cand.desktop_id} ({why}, score={score})"
+                    if cand
+                    else "no .desktop candidate"
+                )
+            print(
+                f"[{status:11}] {w.wid}  WM_CLASS={w.canonical_wm_class!r}  "
+                f"title={w.title[:40]!r}  -> {detail}"
+            )
+        return 0
+
+    # Deduplicate by canonical WM_CLASS so multi-window apps are fixed once.
+    seen_classes: set[str] = set()
+    targets: list[tuple[WindowInfo, DesktopEntry | None, bool]] = []
+    for w in windows:
+        wm_key = (w.canonical_wm_class or w.wid).lower()
+        if wm_key in seen_classes:
+            continue
+        matched, _ = match_gnome_shell(w, entries)
+        broken_icon = matched is not None and not icon_resolves(matched.icon)
+        needs_fix = (
+            matched is None
+            or broken_icon
+            or args.force
+            or args.pick
+            or args.icon is not None
+            or args.desktop is not None
+        )
+        if needs_fix:
+            seen_classes.add(wm_key)
+            targets.append((w, matched, broken_icon))
+
+    if not targets:
+        print("All open windows already match a .desktop entry with a valid icon.")
+        return 0
+
+    USER_APPS_DIR.mkdir(parents=True, exist_ok=True)
+    icons_changed = False
+    apps_changed = False
+    prefix = "[dry-run] " if args.dry_run else ""
+
+    for w, matched, broken_icon in targets:
+        wm_class = w.canonical_wm_class
+        if not wm_class:
+            print(f"Skipping {w.wid} ({w.title!r}): window has no WM_CLASS.", file=sys.stderr)
+            continue
+
+        target_entry: DesktopEntry | None = None
+        match_reason = ""
+
+        if args.desktop:
+            de = parse_desktop_file(args.desktop.expanduser())
+            if not de:
+                print(f"Invalid .desktop file: {args.desktop}", file=sys.stderr)
+                return 1
+            target_entry = de
+            match_reason = f"--desktop {args.desktop}"
+        elif matched is not None:
+            target_entry = matched
+            match_reason = "existing matched entry"
+        else:
+            cand, _, why = find_candidate_desktop(w, entries)
+            if cand is not None:
+                target_entry = cand
+                match_reason = why
+
+        if target_entry is not None:
+            dest_path = target_entry.path
+            copied_override = False
+            if dest_path.parent != USER_APPS_DIR:
+                dest_path = USER_APPS_DIR / target_entry.desktop_id
+                copied_override = True
+                if not args.dry_run:
+                    shutil.copy2(target_entry.path, dest_path)
+
+            updates: dict[str, str] = {"StartupWMClass": wm_class}
+            slug = slugify(target_entry.name or wm_class)
+
+            if args.icon:
+                icon_val = install_custom_icon(args.icon.expanduser(), slug, dry_run=args.dry_run)
+                updates["Icon"] = icon_val
+                icons_changed = True
+            elif broken_icon or not icon_resolves(target_entry.icon):
+                wm_img = extract_net_wm_icon(w.wid)
+                if wm_img is not None:
+                    updates["Icon"] = install_icon_image(wm_img, slug, dry_run=args.dry_run)
+                    icons_changed = True
+                else:
+                    found_icon = find_icon_in_app_dir(w)
+                    if found_icon:
+                        updates["Icon"] = str(found_icon)
+
+            if args.dry_run and copied_override:
+                changed = True
+            else:
+                changed = patch_desktop_file_keys(dest_path, updates, dry_run=args.dry_run) or copied_override
+
+            desktop_synced = sync_matching_desktop_shortcuts(target_entry, updates, dry_run=args.dry_run)
+
+            action = "Copied & patched" if copied_override else ("Patched" if changed else "Already up to date")
+            print(
+                f"{prefix}{action} {dest_path} "
+                f"(WM_CLASS={wm_class!r}, matched via {match_reason})"
+            )
+            for k, v in updates.items():
+                print(f"  {k}={v}")
+            for df in desktop_synced:
+                print(f"  {prefix}Synced Desktop shortcut: {df}")
+
+            apps_changed = apps_changed or changed
+            if args.pin:
+                pinned = pin_desktop_id(dest_path.name, dry_run=args.dry_run)
+                if pinned:
+                    print(f"  {prefix}Pinned {dest_path.name} to dock")
+        else:
+            # No existing .desktop entry: create a new one.
+            exec_cmd = build_exec_for_window(w)
+            if not exec_cmd:
+                print(
+                    f"Skipping {w.wid} (WM_CLASS={wm_class!r}, title={w.title!r}): "
+                    "no matching .desktop file and could not determine a launchable Exec command "
+                    "(pass --desktop FILE to link an existing launcher).",
+                    file=sys.stderr,
+                )
+                continue
+
+            app_name = args.name or wm_class or w.title
+            slug = slugify(app_name)
+            dest_path = USER_APPS_DIR / f"{slug}.desktop"
+
+            icon_val = ""
+            if args.icon:
+                icon_val = install_custom_icon(args.icon.expanduser(), slug, dry_run=args.dry_run)
+                icons_changed = True
+            else:
+                wm_img = extract_net_wm_icon(w.wid)
+                if wm_img is not None:
+                    icon_val = install_icon_image(wm_img, slug, dry_run=args.dry_run)
+                    icons_changed = True
+                else:
+                    found_icon = find_icon_in_app_dir(w)
+                    if found_icon:
+                        icon_val = str(found_icon)
+
+            content_lines = [
+                "[Desktop Entry]",
+                "Type=Application",
+                f"Name={app_name}",
+                f"Exec={exec_cmd}",
+                *([] if not icon_val else [f"Icon={icon_val}"]),
+                f"StartupWMClass={wm_class}",
+                "Terminal=false",
+                "Categories=Utility;",
+                "",
+            ]
+            if not args.dry_run:
+                dest_path.write_text("\n".join(content_lines), encoding="utf-8")
+
+            print(f"{prefix}Created {dest_path} (WM_CLASS={wm_class!r})")
+            print(f"  Name={app_name}")
+            print(f"  Exec={exec_cmd}")
+            print(f"  Icon={icon_val or '<none found; pass --icon PATH>'}")
+            apps_changed = True
+            if args.pin:
+                pinned = pin_desktop_id(dest_path.name, dry_run=args.dry_run)
+                if pinned:
+                    print(f"  {prefix}Pinned {dest_path.name} to dock")
+
+    if apps_changed or icons_changed:
+        refresh_desktop_caches(icons_changed=icons_changed, dry_run=args.dry_run)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
