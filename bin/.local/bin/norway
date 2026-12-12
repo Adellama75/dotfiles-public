@@ -19,6 +19,7 @@ Options:
 """
 
 import fcntl
+import hashlib
 import json
 import os
 import shlex
@@ -38,6 +39,7 @@ CONFIG_DIR = Path.home() / ".config/vopono/configs"
 class CountryProfile:
     name: str
     label: str
+    netns: str
     env_var: str
     configs: tuple[str, ...]
     tab_colors: tuple[str, ...]
@@ -47,6 +49,7 @@ PROFILES: dict[str, CountryProfile] = {
     "norway": CountryProfile(
         name="norway",
         label="Norway",
+        netns="vo_no",
         env_var="NORWAY_VPN_CONFIG",
         configs=("norway.conf", "surfshark-no.conf", "proton-no-free.conf"),
         # Norwegian flag: crimson red active, navy blue inactive, white text.
@@ -60,6 +63,7 @@ PROFILES: dict[str, CountryProfile] = {
     "netherlands": CountryProfile(
         name="netherlands",
         label="Netherlands",
+        netns="vo_nl",
         env_var="NETHERLANDS_VPN_CONFIG",
         configs=("netherlands.conf", "surfshark-nl.conf", "proton-nl-free.conf"),
         # Dutch Oranje active, Dutch flag cobalt blue inactive.
@@ -73,6 +77,7 @@ PROFILES: dict[str, CountryProfile] = {
     "ireland": CountryProfile(
         name="ireland",
         label="Ireland",
+        netns="vo_ie",
         env_var="IRELAND_VPN_CONFIG",
         configs=("ireland.conf", "surfshark-ie.conf", "proton-ie.conf"),
         # Irish emerald green active, deep shamrock green inactive.
@@ -173,7 +178,6 @@ def run_inner() -> int:
 
     prog = os.environ.pop("VPN_SANDBOX_PROG", "vpn-sandbox")
     started_path = os.environ.pop("VPN_SANDBOX_STARTED_FILE", None)
-    tty_path = os.environ.pop("VPN_SANDBOX_STDOUT_TTY", None)
     fifo_path = os.environ.pop("VPN_SANDBOX_STDOUT_FIFO", None)
     raw_argv = os.environ.pop("VPN_SANDBOX_EXEC_ARGV", None)
     raw_restore = os.environ.pop("VPN_SANDBOX_RESTORE_ENV", None)
@@ -188,15 +192,7 @@ def run_inner() -> int:
         except OSError:
             pass
 
-    if tty_path:
-        try:
-            fd = os.open(tty_path, os.O_WRONLY)
-            os.dup2(fd, 1)
-            if fd != 1:
-                os.close(fd)
-        except OSError:
-            pass
-    elif fifo_path:
+    if fifo_path:
         fd = os.open(fifo_path, os.O_WRONLY)
         os.dup2(fd, 1)
         if fd != 1:
@@ -349,6 +345,11 @@ def main() -> int:
         cmd = [shell]
 
     disable_ipv6 = opts["no_ipv6"] or not config_has_ipv6(config)
+    if opts["config"] or os.environ.get(profile.env_var):
+        digest = hashlib.sha256(str(config.resolve()).encode()).hexdigest()[:6]
+        netns_name = f"{profile.netns}_{digest}"
+    else:
+        netns_name = profile.netns
 
     vopono_cmd = ["vopono"]
     if opts["verbose"]:
@@ -357,6 +358,8 @@ def main() -> int:
         "exec",
         "--custom",
         str(config),
+        "--custom-netns-name",
+        netns_name,
         "--protocol",
         "wireguard",
     ]
@@ -387,44 +390,41 @@ def main() -> int:
     vopono_out_thread: threading.Thread | None = None
     vopono_stdout = None
 
-    if not opts["verbose"]:
-        if sys.stdout.isatty():
-            try:
-                env["VPN_SANDBOX_STDOUT_TTY"] = os.ttyname(1)
-                vopono_stdout = subprocess.PIPE
-            except OSError:
-                vopono_stdout = None
-        else:
-            fifo_path = tmp_dir / "out.fifo"
-            os.mkfifo(fifo_path, 0o600)
-            fifo_rfd = os.open(str(fifo_path), os.O_RDONLY | os.O_NONBLOCK)
-            fifo_wfd = os.open(str(fifo_path), os.O_WRONLY)
-            flags = fcntl.fcntl(fifo_rfd, fcntl.F_GETFL)
-            fcntl.fcntl(fifo_rfd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
-            env["VPN_SANDBOX_STDOUT_FIFO"] = str(fifo_path)
-            vopono_stdout = subprocess.PIPE
+    # Only filter vopono's stdout noise when stdout is piped/redirected.
+    # On a TTY, keep stdin/stdout/stderr on the same unified PTY (otherwise
+    # sudo's use_pty splits fd 0 and fd 1 across different PTYs and leaves
+    # OPOST/ONLCR stuck on fd 1 when full-screen TUIs like agy enter raw mode).
+    if not opts["verbose"] and not sys.stdout.isatty():
+        fifo_path = tmp_dir / "out.fifo"
+        os.mkfifo(fifo_path, 0o600)
+        fifo_rfd = os.open(str(fifo_path), os.O_RDONLY | os.O_NONBLOCK)
+        fifo_wfd = os.open(str(fifo_path), os.O_WRONLY)
+        flags = fcntl.fcntl(fifo_rfd, fcntl.F_GETFL)
+        fcntl.fcntl(fifo_rfd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
+        env["VPN_SANDBOX_STDOUT_FIFO"] = str(fifo_path)
+        vopono_stdout = subprocess.PIPE
 
-            def pump_fifo(fd: int) -> None:
+        def pump_fifo(fd: int) -> None:
+            try:
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    try:
+                        sys.stdout.buffer.write(chunk)
+                        sys.stdout.buffer.flush()
+                    except BrokenPipeError:
+                        break
+            except OSError:
+                pass
+            finally:
                 try:
-                    while True:
-                        chunk = os.read(fd, 65536)
-                        if not chunk:
-                            break
-                        try:
-                            sys.stdout.buffer.write(chunk)
-                            sys.stdout.buffer.flush()
-                        except BrokenPipeError:
-                            break
+                    os.close(fd)
                 except OSError:
                     pass
-                finally:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
 
-            fifo_thread = threading.Thread(target=pump_fifo, args=(fifo_rfd,), daemon=True)
-            fifo_thread.start()
+        fifo_thread = threading.Thread(target=pump_fifo, args=(fifo_rfd,), daemon=True)
+        fifo_thread.start()
 
     win_id = None if opts["no_color"] else os.environ.get("KITTY_WINDOW_ID")
     colored = False
