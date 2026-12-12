@@ -22,6 +22,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -33,6 +34,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 CONFIG_DIR = Path.home() / ".config/vopono/configs"
+LOCKS_DIR = Path.home() / ".config/vopono/locks"
+NETNS_RUN_DIR = Path("/var/run/netns")
+SYS_NET_DIR = Path("/sys/class/net")
 
 
 @dataclass(frozen=True)
@@ -114,6 +118,139 @@ def resolve_config(profile: CountryProfile, explicit: str | None) -> Path | None
         if path.is_file():
             return path
     return None
+
+
+def pid_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def has_live_lock(netns_name: str) -> bool:
+    lock_dir = LOCKS_DIR / netns_name
+    if not lock_dir.is_dir():
+        return False
+    try:
+        entries = list(lock_dir.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        try:
+            pid = int(entry.name)
+        except ValueError:
+            continue
+        if pid_is_alive(pid):
+            return True
+    return False
+
+
+def reap_stale_netns(config: Path, netns_name: str, disable_ipv6: bool) -> None:
+    """Let vopono unmount a stale /var/run/netns/<name> with no live lockfile."""
+    cmd = [
+        "vopono",
+        "exec",
+        "--custom",
+        str(config),
+        "--custom-netns-name",
+        netns_name,
+        "--protocol",
+        "wireguard",
+    ]
+    if disable_ipv6:
+        cmd.append("--disable-ipv6")
+    cmd.append("true")
+    try:
+        subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def find_live_netns_for_config(config: Path) -> str | None:
+    """Reuse any live vopono namespace already running this exact WireGuard config.
+
+    Prevents two namespaces from fighting over the same WireGuard peer key on
+    the same server (e.g. a legacy vo_c_* namespace alongside vo_nl).
+    """
+    if not LOCKS_DIR.is_dir():
+        return None
+    try:
+        want = config.resolve()
+    except OSError:
+        want = config
+    try:
+        lock_dirs = sorted(LOCKS_DIR.iterdir())
+    except OSError:
+        return None
+    for lock_dir in lock_dirs:
+        if not lock_dir.is_dir():
+            continue
+        ns_name = lock_dir.name
+        if not (NETNS_RUN_DIR / ns_name).exists():
+            continue
+        try:
+            entries = list(lock_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                pid = int(entry.name)
+            except ValueError:
+                continue
+            if not pid_is_alive(pid):
+                continue
+            try:
+                text = entry.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            m = re.search(r'config_file:Some\("([^"]+)"\)', text)
+            if not m:
+                continue
+            try:
+                lock_cfg = Path(m.group(1)).resolve()
+            except OSError:
+                lock_cfg = Path(m.group(1))
+            if lock_cfg == want:
+                return ns_name
+    return None
+
+
+def pick_netns_name(base: str, config: Path, disable_ipv6: bool) -> str:
+    """Reuse a live namespace for this config, or pick a clean unblocked slot.
+
+    If a previous vopono died abruptly (e.g. SIGHUP from closing a kitty tab),
+    it can leave either a stale /var/run/netns/<name> (which makes vopono abort
+    once while deleting it) or an orphaned <name>_d veth interface (which makes
+    vopono fail with 'RTNETLINK answers: File exists'). Handle both seamlessly.
+    """
+    existing = find_live_netns_for_config(config)
+    if existing:
+        return existing
+
+    candidates = [base, *(f"{base}{i}" for i in range(2, 10))]
+    for name in candidates:
+        ns_mounted = (NETNS_RUN_DIR / name).exists()
+        if ns_mounted:
+            if has_live_lock(name):
+                continue
+            # Stale mount with no live vopono process: let vopono reap it once.
+            reap_stale_netns(config, name, disable_ipv6)
+            ns_mounted = (NETNS_RUN_DIR / name).exists()
+            if ns_mounted:
+                continue
+        if not (SYS_NET_DIR / f"{name}_d").exists():
+            return name
+    return base
 
 
 def config_has_ipv6(path: Path) -> bool:
@@ -346,10 +483,11 @@ def main() -> int:
 
     disable_ipv6 = opts["no_ipv6"] or not config_has_ipv6(config)
     if opts["config"] or os.environ.get(profile.env_var):
-        digest = hashlib.sha256(str(config.resolve()).encode()).hexdigest()[:6]
-        netns_name = f"{profile.netns}_{digest}"
+        digest = hashlib.sha256(str(config.resolve()).encode()).hexdigest()[:5]
+        netns_base = f"{profile.netns}_{digest}"
     else:
-        netns_name = profile.netns
+        netns_base = profile.netns
+    netns_name = pick_netns_name(netns_base, config, disable_ipv6)
 
     vopono_cmd = ["vopono"]
     if opts["verbose"]:
