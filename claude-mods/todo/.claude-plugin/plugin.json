@@ -1,0 +1,7 @@
+{
+  "name": "todo",
+  "version": "1.0.0",
+  "description": "/todo: this session's steps in a side pane, kept by Claude in ~/.cache/todo/<session id>.md; done steps fold to one line when the list would scroll; /todo 3 ticks a step, /todo <what for> writes the list, /todo off closes it",
+  "author": { "name": "ada" },
+  "types": "./types/index.d.ts"
+}

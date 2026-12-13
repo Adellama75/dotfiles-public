@@ -23,5 +23,26 @@
         "timeout": 5
       }
     ]
+  },
+  "agy-todo": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "bash ~/.gemini/config/hooks/agy-todo.sh",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/.gemini/config/hooks/agy-todo.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
   }
 }

@@ -71,6 +71,10 @@ if (( interactive )); then
       # wait for agy to exit, at most 5s
       wait_agy() { for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || return; sleep 0.05; done; }
       if [ -n "$pane" ] && command -v tmux >/dev/null; then
+        # Close any attached agy-todo side pane first so it doesn't count as another pane.
+        while IFS= read -r tp; do
+          [ -n "$tp" ] && tmux kill-pane -t "$tp" 2>/dev/null || true
+        done < <(tmux list-panes -s -t "$pane" -F '#{pane_id} #{@agy_todo_for}' 2>/dev/null | awk -v p="$pane" '$2 == p {print $1}')
         s=$(tmux display -p -t "$pane" "#{session_id}") || exit 0
         if [ "$(tmux list-panes -s -t "$s" | wc -l)" -le 1 ]; then
           tmux detach-client -s "$s" -E "exit 42"

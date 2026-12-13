@@ -1,0 +1,1139 @@
+#!/usr/bin/env python3
+"""/todo side pane for Antigravity CLI (agy).
+
+Mirrors the Claude Code `todo` mod: each session keeps a markdown checklist at
+~/.cache/todo/<conversation-id>.md, shown in a 46-column side pane beside agy
+(tmux split on cumin / inside tmux, kitty split locally on lavender).
+
+Subcommands:
+  agy-todo watch --file <path> [--parent-pid <pid>] [--session <id>]
+  agy-todo open  --session <id> [--agy-pid <pid>]
+  agy-todo close --session <id>
+  agy-todo tick  --file <path> <id>...
+  agy-todo fold-text --file <path>
+  agy-todo hook                         (reads agy hook JSON from stdin)
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import errno
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tty
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+TODO_DIR = Path.home() / ".cache" / "todo"
+STATE_DIR = TODO_DIR / ".state"
+PANE_DIR = TODO_DIR / ".panes"
+
+TARGET_COLS = 46
+MIN_CHAT_COLS = 65
+MIN_PANE_COLS = 28
+
+# Palette matching kitty's Catppuccin Mocha theme (#151520 background) & agy-transcript.
+RESET = "\x1b[0m"
+BOLD = "\x1b[1m"
+ITALIC = "\x1b[3m"
+STRIKE = "\x1b[9m"
+
+
+def _fg(r: int, g: int, b: int) -> str:
+    return f"\x1b[38;2;{r};{g};{b}m"
+
+
+def _bg(r: int, g: int, b: int) -> str:
+    return f"\x1b[48;2;{r};{g};{b}m"
+
+
+BG = _bg(0x15, 0x15, 0x20)        # #151520
+DIM = _fg(0x58, 0x5B, 0x70)       # #585B70
+ID_COL = _fg(0x8F, 0x95, 0xAA)    # #8F95AA
+ACCENT = _fg(0xCB, 0xA6, 0xF7)    # #CBA6F7 (mauve headings)
+DONE = _fg(0x98, 0xF3, 0x90)      # #98F390 (green)
+NEON = _fg(0x83, 0xB2, 0xFF)      # #83B2FF (agy / Neon steps)
+HERS = _fg(0xFF, 0xB8, 0xEB)      # #FFB8EB (Ada's "you:" steps)
+PEER = _fg(0xF0, 0xA0, 0x4B)      # #F0A04B (Claude / Codex / Sol / partner steps)
+
+FORMAT = (
+    "Format: one step per line, `- [ ] T1 text` (`- [~] T1 text` while it is being done, "
+    "`- [x] T1 text` once done), ids T1, T2, ... never reused (a problem sheet keeps its own "
+    "question numbers: Q3); `## Heading` lines group steps; two spaces of indent make a sub-step; "
+    "a plain `- text` line is a note. "
+    "A step is one short plain sentence she can read cold; details go on a note line under it. "
+    "Only this session's job goes on the list: nothing pulled in from other task lists (e.g. td.md), "
+    "and things for another time go under `## Later`, which the pane leaves out of the count. "
+    "Build it from any plan that already exists in this session and keep that plan's ids. "
+    'Two kinds of list. Stepped work (a deploy, a build): steps in order, hers starting with "you:"; '
+    'in a paired or delegated job the steps a partner model (Claude/Codex/Sol) does start with "claude:" '
+    '(or "partner:"/"codex:"), a step both sides do goes on twice, once each. '
+    "Study, or anything she picks from: the first line is `mode: pick`, about five items, each one "
+    "question or one part and never a whole sheet, one of them small enough to start cold, in no order. "
+    "Never a time, a duration, an estimate or a pace on any list. "
+    "Keep it current without being asked: mark a step doing (`[~]`) when its work starts, several at "
+    "once when they run together (a running agent or job counts; a `you:` step is doing when it is her "
+    'turn), tick it the moment it is done (also when she says "T3 done"), and never leave a step doing '
+    "once its work stopped: a step that waits goes back to `[ ]`. "
+    "Add steps that come up, never delete a done one. "
+    "When the done steps would make her scroll, the pane folds them (and the notes under them) to one "
+    "line by itself: keep every step on its own line in the file, never fold them by hand, and put a "
+    "done step's note she still needs (a final pick, a link) under an open step. "
+    "When she scraps a step, remove it and check in the same turn whether any source note or plan needs "
+    "the same change. "
+    "She sees the file in a side pane within a second and can tick a step herself with /todo 3: do not "
+    "repeat the list or routine ticks in a reply, and name a step by its words, not only its id."
+)
+
+TASK_RE = re.compile(r"^([ \t]*)- \[([ xX~])\]\s*([A-Za-z]{1,2}\d+)?\s*(.*?)\r?$")
+IDS_RE = re.compile(r"^[a-z]{0,2}\d+$", re.IGNORECASE)
+IDLIST_RE = re.compile(
+    r"^- \[[ xX~]\]\s*([A-Za-z]{1,2}\d+(?:-(?:[A-Za-z]{1,2})?\d+)?(?:\s*,\s*[A-Za-z]{1,2}\d+(?:-(?:[A-Za-z]{1,2})?\d+)?)*)(?=[\s:]|$):?\s*(.*?)\r?$"
+)
+YOU_RE = re.compile(r"^you:\s*", re.IGNORECASE)
+PEER_RE = re.compile(r"^(?:claude|codex|sol|partner):\s*", re.IGNORECASE)
+STRIP_PEER_RE = re.compile(r"^(?:claude|partner):\s*", re.IGNORECASE)
+STRIP_SELF_RE = re.compile(r"^(?:neon|gemini|agy):\s*", re.IGNORECASE)
+PICK_RE = re.compile(r"^mode:\s*pick\s*$", re.IGNORECASE)
+LATER_RE = re.compile(r"^later\b", re.IGNORECASE)
+TICK_NOISE_RE = re.compile(r"^(?:done|undo|tick|untick|x)$", re.IGNORECASE)
+TODO_CMD_RE = re.compile(r"^\s*/todo(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+
+
+@dataclasses.dataclass
+class Item:
+    kind: str  # 'head' | 'todo' | 'doing' | 'done' | 'note' | 'fold'
+    id: str
+    body: str
+    depth: int
+    ids: list[str]
+
+
+@dataclasses.dataclass
+class Section:
+    head: str
+    items: list[Item]
+
+
+def expand(spec: str) -> list[str]:
+    """'T1-T3, T5' -> ['T1', 'T2', 'T3', 'T5']."""
+    out: list[str] = []
+    for part in re.split(r"\s*,\s*", spec):
+        m = re.match(r"^([A-Za-z]{1,2})(\d+)(?:-(?:[A-Za-z]{1,2})?(\d+))?$", part)
+        if not m:
+            continue
+        prefix = m.group(1)
+        a = int(m.group(2))
+        b = min(max(a, int(m.group(3) or a)), a + 999)
+        for k in range(a, b + 1):
+            out.append(f"{prefix}{k}")
+    return out
+
+
+def ranges(ids: list[str]) -> str:
+    """['T1', 'T2', 'T3', 'T5'] -> 'T1-T3, T5'."""
+    by: dict[str, tuple[str, list[int]]] = {}
+    for ident in ids:
+        m = re.match(r"^([A-Za-z]{1,2})(\d+)$", ident)
+        if not m:
+            continue
+        k = m.group(1).lower()
+        if k not in by:
+            by[k] = (m.group(1), [])
+        by[k][1].append(int(m.group(2)))
+    out: list[str] = []
+    for at, ns in by.values():
+        s = sorted(set(ns))
+        i = 0
+        while i < len(s):
+            j = i
+            while j + 1 < len(s) and s[j + 1] == s[j] + 1:
+                j += 1
+            out.append(f"{at}{s[i]}-{at}{s[j]}" if j > i else f"{at}{s[i]}")
+            i = j + 1
+    return ", ".join(out)
+
+
+def parse(raw: str) -> list[Item]:
+    items: list[Item] = []
+    for line in re.split(r"\r?\n", raw):
+        if not line.strip() or PICK_RE.match(line.strip()):
+            continue
+        if line.startswith("#"):
+            items.append(Item("head", "", re.sub(r"^#+\s*", "", line), 0, []))
+            continue
+        m = TASK_RE.match(line)
+        if not m:
+            items.append(Item("note", "", re.sub(r"^-\s*", "", line.strip()), 0, []))
+            continue
+        indent = len((m.group(1) or "").replace("\t", "  "))
+        mark = m.group(2)
+        kind = "todo" if mark == " " else "doing" if mark == "~" else "done"
+        f = IDLIST_RE.match(line.lstrip())
+        if f and re.search(r"[-,]", f.group(1)):
+            items.append(Item(kind, f.group(1), f.group(2) or "", indent // 2, expand(f.group(1))))
+            continue
+        ident = m.group(3) or ""
+        items.append(Item(kind, ident, m.group(4) or "", indent // 2, [ident] if ident else []))
+    return items
+
+
+def weight(item: Item) -> int:
+    return max(1, len(item.ids))
+
+
+def sections(items: list[Item]) -> list[Section]:
+    out = [Section("", [])]
+    for item in items:
+        if item.kind == "head":
+            out.append(Section(item.body, []))
+        else:
+            out[-1].items.append(item)
+    return [s for s in out if s.head != "" or s.items]
+
+
+def fold(secs: list[Section]) -> list[Section]:
+    done: list[Item] = []
+    kept: list[Section] = []
+    for s in secs:
+        if LATER_RE.match(s.head):
+            kept.append(s)
+            continue
+        items: list[Item] = []
+        under = False
+        for item in s.items:
+            if item.kind == "note":
+                if not under:
+                    items.append(item)
+                continue
+            under = item.kind == "done"
+            if under:
+                done.append(item)
+            else:
+                items.append(item)
+        had_steps = any(i.kind != "note" for i in s.items)
+        has_steps = any(i.kind != "note" for i in items)
+        if has_steps or not had_steps or (s.head == "" and items):
+            kept.append(Section(s.head, items))
+    if not done:
+        return secs
+    n = sum(weight(i) for i in done)
+    all_ids = [ident for i in done for ident in i.ids]
+    line = Section("", [Item("fold", ranges(all_ids), f"{n} done", 0, [])])
+    at = next((idx for idx, s in enumerate(kept) if LATER_RE.match(s.head)), -1)
+    if at == -1:
+        return [*kept, line]
+    return [*kept[:at], line, *kept[at:]]
+
+
+def char_width(ch: str) -> int:
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def display_width(text: str) -> int:
+    return sum(char_width(c) for c in text)
+
+
+def wrap_text(text: str, width: int) -> list[str]:
+    if width < 1:
+        return [text] if text else [""]
+    words = text.split()
+    if not words:
+        return [""]
+    lines: list[str] = []
+    cur = ""
+    cur_w = 0
+    for word in words:
+        ww = display_width(word)
+        if cur and cur_w + 1 + ww <= width:
+            cur += " " + word
+            cur_w += 1 + ww
+            continue
+        if cur:
+            lines.append(cur)
+            cur = ""
+            cur_w = 0
+        if ww <= width:
+            cur = word
+            cur_w = ww
+        else:
+            # Break long word cleanly by display columns.
+            chunk = ""
+            cw = 0
+            for ch in word:
+                w = char_width(ch)
+                if cw + w > width and chunk:
+                    lines.append(chunk)
+                    chunk = ch
+                    cw = w
+                else:
+                    chunk += ch
+                    cw += w
+            cur = chunk
+            cur_w = cw
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
+def fold_text(raw: str) -> str:
+    is_pick = any(PICK_RE.match(l.strip()) for l in re.split(r"\r?\n", raw))
+    out: list[str] = ["mode: pick"] if is_pick else []
+    for s in fold(sections(parse(raw))):
+        if s.head:
+            out.append(f"## {s.head}")
+        for i in s.items:
+            if i.kind == "note":
+                out.append(f"- {i.body}")
+            elif i.kind == "fold":
+                out.append(f"- [x] {i.id} ({i.body}, folded to one line here; the file keeps every step)")
+            else:
+                box = " " if i.kind == "todo" else "~" if i.kind == "doing" else "x"
+                prefix = f"{i.id} " if i.id else ""
+                out.append(f"{'  ' * i.depth}- [{box}] {prefix}{i.body}")
+    return "\n".join(out)
+
+
+def tick(raw: str, words: list[str]) -> tuple[str, list[str]]:
+    lines = raw.split("\n")
+    all_tasks: list[tuple[int, re.Match[str], Item | None]] = []
+    for idx, line in enumerate(lines):
+        if line.startswith("#"):
+            continue
+        m = TASK_RE.match(line)
+        if m:
+            parsed = parse(line)
+            all_tasks.append((idx, m, parsed[0] if parsed else None))
+    tasks = [t for t in all_tasks if len(t[2].ids if t[2] else []) <= 1]
+    said: list[str] = []
+    for w in words:
+        wl = w.lower()
+        found = next((t for t in tasks if (t[1].group(3) or "").lower() == wl), None)
+        if not found:
+            found = next((t for t in tasks if re.sub(r"^\D+", "", t[1].group(3) or "") == w), None)
+        if not found:
+            in_fold = any(
+                any(ident.lower() == wl or re.sub(r"^\D+", "", ident) == w for ident in (t[2].ids if t[2] else []))
+                for t in all_tasks
+            )
+            said.append(f"{w}: done, on a folded line" if in_fold else f"{w}: no such step")
+            continue
+        idx, m, _ = found
+        was_done = m.group(2) in ("x", "X")
+        lines[idx] = re.sub(r"\[[ xX~]\]", "[ ]" if was_done else "[x]", lines[idx], count=1)
+        said.append(f"{m.group(3) or w} {'reopened' if was_done else 'done'}")
+    return "\n".join(lines), said
+
+
+def bar(done: int, total: int) -> str:
+    n = 12
+    full = 0 if total == 0 else int((done / total) * n + 0.5)
+    return "▰" * full + "▱" * (n - full)
+
+
+def _pad_line(ansi_text: str, visible_w: int, total_cols: int) -> str:
+    rem = max(0, total_cols - visible_w)
+    return f"{BG}{ansi_text}{BG}{' ' * rem}{RESET}"
+
+
+def render_lines(raw: str, cols: int, rows: int) -> list[str]:
+    """Render the todo pane into exact terminal lines with full-width #151520 background."""
+    cols = max(20, cols)
+    rows = max(6, rows)
+    inner = max(12, cols - 2)  # 1-column padding left & right
+
+    is_pick = any(PICK_RE.match(l.strip()) for l in re.split(r"\r?\n", raw))
+    items = parse(raw)
+    secs = sections(items)
+    is_task = lambda i: i.kind not in ("head", "note")
+    tasks = [i for s in secs if not LATER_RE.match(s.head) for i in s.items if is_task(i)]
+    total = sum(weight(i) for i in tasks)
+    done = sum(weight(i) for i in tasks if i.kind == "done")
+    all_done = len(tasks) > 0 and done == total
+
+    doing = [i for i in tasks if i.kind == "doing"]
+    first = None if is_pick else next((i for i in tasks if i.kind == "todo"), None)
+    now = doing if doing else ([first] if first else [])
+    hers_now = [] if is_pick else [i for i in now if YOU_RE.match(i.body)]
+
+    def is_finished(s: Section) -> bool:
+        st = [i for i in s.items if is_task(i)]
+        return (
+            s.head != ""
+            and not LATER_RE.match(s.head)
+            and len(secs) > 1
+            and len(st) > 0
+            and all(i.kind == "done" for i in st)
+        )
+
+    def build_body(sec_list: list[Section]) -> list[tuple[str, int]]:
+        out: list[tuple[str, int]] = []
+        for s in sec_list:
+            st = [i for i in s.items if is_task(i)]
+            is_later = bool(LATER_RE.match(s.head))
+            f_item = next((i for i in s.items if i.kind == "fold"), None)
+            if f_item is not None:
+                out.append(("", 0))
+                txt = f"✓ {f_item.body}" + (f" · {f_item.id}" if f_item.id else "")
+                for wline in wrap_text(txt, inner):
+                    out.append((f" {DIM}{wline}", 1 + display_width(wline)))
+                continue
+            if is_finished(s):
+                out.append(("", 0))
+                cnt = sum(weight(i) for i in st)
+                txt = f"✓ {s.head} · {cnt} done"
+                for wline in wrap_text(txt, inner):
+                    out.append((f" {DIM}{wline}", 1 + display_width(wline)))
+                continue
+            if s.head:
+                out.append(("", 0))
+                hcol = ID_COL if is_later else f"{ACCENT}{BOLD}"
+                for wline in wrap_text(s.head, inner):
+                    out.append((f" {hcol}{wline}", 1 + display_width(wline)))
+            for i in s.items:
+                if i.kind == "note":
+                    for wline in wrap_text(i.body, inner):
+                        out.append((f" {ID_COL}{ITALIC}{wline}", 1 + display_width(wline)))
+                    continue
+                is_done = i.kind == "done"
+                is_next = i.kind == "doing" or (i is first and not doing)
+                is_peer = (not is_pick) and bool(PEER_RE.match(i.body))
+                is_self = (not is_pick) and (not is_peer) and (not YOU_RE.match(i.body))
+                who = PEER if is_peer else NEON if is_self else HERS
+                mark = "✓" if is_done else "●" if is_next else "○"
+                mark_col = DONE if is_done else (who if is_next else ID_COL)
+                many = len(i.ids) > 1
+                body_txt = STRIP_SELF_RE.sub("", STRIP_PEER_RE.sub("", YOU_RE.sub("", i.body)))
+                display_body = f"{i.id} {body_txt}" if many else body_txt
+                pad_left = i.depth * 2
+                id_str = ("" if many else i.id).ljust(3)
+                prefix_w = 1 + pad_left + 2 + len(id_str) + 1  # left pad + indent + "● " + id + " "
+                avail = max(8, inner - (prefix_w - 1))
+                wrapped = wrap_text(display_body, avail)
+                id_style = DIM if is_done else ID_COL
+                text_style = DIM if is_done else (ID_COL if is_later else who)
+                if is_next:
+                    text_style += BOLD
+                if is_done:
+                    text_style += STRIKE
+                for wi, wline in enumerate(wrapped):
+                    if wi == 0:
+                        left = f"{' ' * (1 + pad_left)}{mark_col}{mark} {BG}{id_style}{id_str} "
+                    else:
+                        left = " " * prefix_w
+                    line_ansi = f"{left}{BG}{text_style}{wline}"
+                    out.append((line_ansi, prefix_w + display_width(wline)))
+        return out
+
+    # Build top header + banners.
+    top: list[tuple[str, int]] = []
+    # Row 0: title bar (TODO on left, subtle q close on right)
+    title = "TODO"
+    hint = "q close"
+    gap = max(1, inner - len(title) - len(hint))
+    top.append((f" {ACCENT}{BOLD}{title}{RESET}{BG}{' ' * gap}{DIM}{hint}", 1 + len(title) + gap + len(hint)))
+    top.append(("", 0))
+
+    if is_pick:
+        lbl = f"{done} done" if done > 0 else "pick any"
+        col = DONE if done > 0 else ID_COL
+        top.append((f" {col}{lbl}", 1 + len(lbl)))
+    else:
+        b = bar(done, total)
+        suffix = f" {done}/{total} done"
+        top.append((f" {DONE}{b}{BG}{ID_COL}{suffix}", 1 + display_width(b) + len(suffix)))
+
+    if all_done:
+        top.append(("", 0))
+        msg = "all done, this session can close"
+        for wline in wrap_text(msg, inner):
+            top.append((f" {DONE}{BOLD}{wline}", 1 + display_width(wline)))
+
+    if hers_now:
+        top.append(("", 0))
+        for i in hers_now:
+            clean = YOU_RE.sub("", i.body)
+            msg = f"needs you: {i.id} {clean}".strip()
+            for wline in wrap_text(msg, inner):
+                top.append((f" {HERS}{BOLD}{wline}", 1 + display_width(wline)))
+    elif (not is_pick) and now:
+        top.append(("", 0))
+        msg = "nothing needs you now"
+        top.append((f" {DIM}{msg}", 1 + len(msg)))
+
+    if not items:
+        top.append(("", 0))
+        msg = "no list yet: /todo writes one"
+        for wline in wrap_text(msg, inner):
+            top.append((f" {DIM}{wline}", 1 + display_width(wline)))
+
+    body_full = build_body(secs)
+    # Auto-fold done steps if full view would scroll past visible rows (leave 1 bottom pad row).
+    if done > 0 and len(top) + len(body_full) + 1 > rows:
+        body_shown = build_body(fold(secs))
+    else:
+        body_shown = body_full
+
+    combined = top + body_shown
+    return [_pad_line(a, w, cols) for a, w in combined]
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError as e:
+        return e.errno == errno.EPERM
+
+
+def find_agy_pid() -> int | None:
+    p = os.getpid()
+    while p > 1:
+        try:
+            exe = os.readlink(f"/proc/{p}/exe").removesuffix(" (deleted)")
+            base = os.path.basename(exe)
+            if base == "agy" or re.match(r"^agy\.\d+\.old$", base):
+                return p
+            stat = Path(f"/proc/{p}/stat").read_text()
+            p = int(stat[stat.rfind(")") + 2 :].split()[1])
+        except OSError:
+            return None
+    return None
+
+
+def is_interactive_agy(pid: int) -> bool:
+    try:
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    for idx, raw_arg in enumerate(args):
+        if idx == 0 or not raw_arg:
+            continue
+        arg = raw_arg.decode("utf-8", errors="replace")
+        if idx == 1 and arg == "acp":
+            return False
+        if arg == "--":
+            break
+        if arg in ("-p", "--print", "--prompt") or arg.startswith(("-p=", "--print=", "--prompt=")):
+            return False
+    return True
+
+
+def read_proc_env(pid: int) -> dict[str, str]:
+    env: dict[str, str] = {}
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+        for entry in raw.split(b"\0"):
+            if b"=" in entry:
+                k, v = entry.split(b"=", 1)
+                env[k.decode("utf-8", errors="replace")] = v.decode("utf-8", errors="replace")
+    except OSError:
+        pass
+    return env
+
+
+def todo_file_for(session_id: str) -> Path:
+    return TODO_DIR / f"{session_id}.md"
+
+
+def pane_state_path(session_id: str) -> Path:
+    return PANE_DIR / f"{session_id}.json"
+
+
+def hook_state_path(session_id: str) -> Path:
+    return STATE_DIR / f"{session_id}.json"
+
+
+def load_json(path: Path) -> dict[str, Any]:
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return {}
+
+
+def save_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(path)
+
+
+def pane_is_alive(info: dict[str, Any]) -> bool:
+    backend = info.get("backend")
+    target = str(info.get("target") or "")
+    if not backend or not target:
+        return False
+    if backend == "tmux":
+        env = dict(os.environ)
+        if info.get("tmux"):
+            env["TMUX"] = str(info["tmux"])
+        r = subprocess.run(["tmux", "list-panes", "-a", "-F", "#{pane_id}"], capture_output=True, text=True, env=env)
+        return r.returncode == 0 and target in r.stdout.splitlines()
+    if backend == "kitty":
+        listen = info.get("kitty_listen_on")
+        if not listen:
+            return False
+        r = subprocess.run(
+            ["kitty", "@", "--to", listen, "ls", "--match", f"id:{target}"],
+            capture_output=True,
+            text=True,
+        )
+        return r.returncode == 0 and bool(r.stdout.strip()) and r.stdout.strip() != "[]"
+    return False
+
+
+def open_pane(session_id: str, agy_pid: int | None = None) -> bool:
+    TODO_DIR.mkdir(parents=True, exist_ok=True)
+    pstate = pane_state_path(session_id)
+    existing = load_json(pstate)
+    if existing and pane_is_alive(existing):
+        return True
+
+    if agy_pid is None:
+        agy_pid = find_agy_pid()
+    if agy_pid is not None and not is_interactive_agy(agy_pid):
+        return False
+
+    env = dict(os.environ)
+    if agy_pid is not None:
+        for k, v in read_proc_env(agy_pid).items():
+            env.setdefault(k, v)
+
+    f = todo_file_for(session_id)
+    exe = os.path.abspath(sys.argv[0])
+    watch_cmd = [exe, "watch", "--file", str(f), "--session", session_id]
+    if agy_pid is not None:
+        watch_cmd += ["--parent-pid", str(agy_pid)]
+
+    tmux_pane = env.get("TMUX_PANE")
+    if tmux_pane and env.get("TMUX") and shutil.which("tmux"):
+        # Compute pane width without squeezing chat below MIN_CHAT_COLS.
+        w_out = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", tmux_pane, "#{window_width}"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        win_w = int(w_out.stdout.strip()) if w_out.returncode == 0 and w_out.stdout.strip().isdigit() else 120
+        width = TARGET_COLS if win_w >= TARGET_COLS + MIN_CHAT_COLS else max(MIN_PANE_COLS, min(TARGET_COLS, win_w - MIN_CHAT_COLS))
+        if width < MIN_PANE_COLS:
+            width = max(24, win_w // 3)
+        r = subprocess.run(
+            [
+                "tmux",
+                "split-window",
+                "-h",
+                "-d",
+                "-l",
+                str(width),
+                "-t",
+                tmux_pane,
+                "-P",
+                "-F",
+                "#{pane_id}",
+                *watch_cmd,
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            new_pane = r.stdout.strip()
+            subprocess.run(
+                ["tmux", "set-option", "-p", "-t", new_pane, "@agy_todo_for", tmux_pane],
+                capture_output=True,
+                env=env,
+            )
+            subprocess.run(
+                ["tmux", "select-pane", "-t", new_pane, "-T", "TODO"],
+                capture_output=True,
+                env=env,
+            )
+            save_json(
+                pstate,
+                {
+                    "backend": "tmux",
+                    "target": new_pane,
+                    "parent_pane": tmux_pane,
+                    "tmux": env.get("TMUX"),
+                    "agy_pid": agy_pid,
+                },
+            )
+            return True
+        return False
+
+    kitty_win = env.get("KITTY_WINDOW_ID")
+    kitty_listen = env.get("KITTY_LISTEN_ON")
+    if kitty_win and kitty_listen and shutil.which("kitty"):
+        r = subprocess.run(
+            [
+                "kitty",
+                "@",
+                "--to",
+                kitty_listen,
+                "launch",
+                "--match",
+                f"window_id:{kitty_win}",
+                "--type=window",
+                "--location=after",
+                "--keep-focus",
+                "--title=TODO",
+                *watch_cmd,
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            new_id = r.stdout.strip().splitlines()[-1].strip()
+
+            def _kitty_widths() -> tuple[int, int]:
+                ls_r = subprocess.run(
+                    ["kitty", "@", "--to", kitty_listen, "ls", "--match", f"window_id:{kitty_win}"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                if ls_r.returncode != 0:
+                    return 0, 0
+                try:
+                    tabs = [t for o in json.loads(ls_r.stdout) for t in o.get("tabs", [])]
+                    wins = [w for t in tabs for w in t.get("windows", [])]
+                    cw = next((w.get("columns", 0) for w in wins if str(w.get("id")) == str(kitty_win)), 0)
+                    tw = next((w.get("columns", 0) for w in wins if str(w.get("id")) == str(new_id)), 0)
+                    return cw, tw
+                except Exception:
+                    return 0, 0
+
+            # Adjust width toward TARGET_COLS without squeezing the chat window.
+            chat_w, todo_w = 0, 0
+            for _ in range(6):
+                chat_w, todo_w = _kitty_widths()
+                if todo_w > 0:
+                    break
+                time.sleep(0.05)
+            total_w = chat_w + todo_w
+            if todo_w > 0 and total_w > 0:
+                desired = TARGET_COLS if total_w >= TARGET_COLS + MIN_CHAT_COLS else max(MIN_PANE_COLS, total_w - MIN_CHAT_COLS)
+                delta = desired - todo_w
+                if delta != 0:
+                    subprocess.run(
+                        [
+                            "kitty",
+                            "@",
+                            "--to",
+                            kitty_listen,
+                            "resize-window",
+                            "--match",
+                            f"id:{new_id}",
+                            "--axis",
+                            "horizontal",
+                            "--increment",
+                            str(delta),
+                        ],
+                        capture_output=True,
+                        env=env,
+                    )
+                    _, todo_after = _kitty_widths()
+                    if todo_after == todo_w:
+                        subprocess.run(
+                            [
+                                "kitty",
+                                "@",
+                                "--to",
+                                kitty_listen,
+                                "resize-window",
+                                "--match",
+                                f"id:{kitty_win}",
+                                "--axis",
+                                "horizontal",
+                                "--increment",
+                                str(-delta),
+                            ],
+                            capture_output=True,
+                            env=env,
+                        )
+            save_json(
+                pstate,
+                {
+                    "backend": "kitty",
+                    "target": new_id,
+                    "parent_window": kitty_win,
+                    "kitty_listen_on": kitty_listen,
+                    "agy_pid": agy_pid,
+                },
+            )
+            return True
+    return False
+
+
+def close_pane(session_id: str) -> bool:
+    pstate = pane_state_path(session_id)
+    info = load_json(pstate)
+    closed = False
+    if info:
+        backend = info.get("backend")
+        target = str(info.get("target") or "")
+        if backend == "tmux" and target and shutil.which("tmux"):
+            env = dict(os.environ)
+            if info.get("tmux"):
+                env["TMUX"] = str(info["tmux"])
+            r = subprocess.run(["tmux", "kill-pane", "-t", target], capture_output=True, env=env)
+            closed = r.returncode == 0
+        elif backend == "kitty" and target and info.get("kitty_listen_on") and shutil.which("kitty"):
+            r = subprocess.run(
+                ["kitty", "@", "--to", info["kitty_listen_on"], "close-window", "--match", f"id:{target}"],
+                capture_output=True,
+            )
+            closed = r.returncode == 0
+        try:
+            pstate.unlink()
+        except OSError:
+            pass
+    return closed
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    parent_pid: int | None = args.parent_pid
+    session_id: str | None = args.session
+
+    fd = sys.stdin.fileno()
+    is_tty = os.isatty(fd)
+    old_tty = termios.tcgetattr(fd) if is_tty else None
+    resized = True
+
+    def on_winch(_sig: int, _frame: Any) -> None:
+        nonlocal resized
+        resized = True
+
+    def on_exit(_sig: int, _frame: Any) -> None:
+        raise KeyboardInterrupt()
+
+    signal.signal(signal.SIGWINCH, on_winch)
+    signal.signal(signal.SIGTERM, on_exit)
+    signal.signal(signal.SIGHUP, on_exit)
+
+    scroll = 0
+    last_mtime: float | None = -1.0
+    last_raw = ""
+    last_size = (0, 0)
+
+    def cleanup() -> None:
+        if is_tty and old_tty is not None:
+            try:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
+            except Exception:
+                pass
+        sys.stdout.write("\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+        if session_id:
+            try:
+                pstate = pane_state_path(session_id)
+                info = load_json(pstate)
+                if info and info.get("agy_pid") == parent_pid:
+                    pstate.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    try:
+        if is_tty:
+            tty.setcbreak(fd)
+        # Enter alternate screen, hide cursor, enable SGR mouse wheel.
+        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
+        sys.stdout.flush()
+
+        while True:
+            if parent_pid is not None and not pid_alive(parent_pid):
+                break
+
+            try:
+                st = path.stat()
+                mtime: float | None = st.st_mtime
+            except OSError:
+                mtime = None
+
+            size = shutil.get_terminal_size((TARGET_COLS, 30))
+            cols, rows = size.columns, size.lines
+
+            if mtime != last_mtime or (cols, rows) != last_size or resized:
+                resized = False
+                last_size = (cols, rows)
+                if mtime != last_mtime:
+                    last_mtime = mtime
+                    try:
+                        last_raw = path.read_text(encoding="utf-8", errors="replace") if mtime is not None else ""
+                    except OSError:
+                        last_raw = ""
+                lines = render_lines(last_raw, cols, rows)
+                max_scroll = max(0, len(lines) - rows)
+                scroll = max(0, min(scroll, max_scroll))
+                visible = lines[scroll : scroll + rows]
+                while len(visible) < rows:
+                    visible.append(_pad_line("", 0, cols))
+                if max_scroll > 0 and rows >= 2:
+                    indicator = f" {scroll + 1}-{min(len(lines), scroll + rows)}/{len(lines)} "
+                    visible[-1] = _pad_line(f" {DIM}{indicator}", 1 + len(indicator), cols)
+                buf = "\x1b[H" + "\r\n".join(visible)
+                sys.stdout.write(buf)
+                sys.stdout.flush()
+
+            if is_tty:
+                rlist, _, _ = select.select([fd], [], [], 0.5)
+                if rlist:
+                    data = os.read(fd, 64)
+                    if not data:
+                        break
+                    if data in (b"q", b"Q", b"\x1b", b"\x03"):
+                        break
+                    if data in (b"j", b"\x1b[B"):
+                        scroll += 1
+                        resized = True
+                    elif data in (b"k", b"\x1b[A"):
+                        scroll = max(0, scroll - 1)
+                        resized = True
+                    elif data == b"\x1b[6~":  # PgDn
+                        scroll += max(1, rows // 2)
+                        resized = True
+                    elif data == b"\x1b[5~":  # PgUp
+                        scroll = max(0, scroll - max(1, rows // 2))
+                        resized = True
+                    elif b"\x1b[<64;" in data:  # mouse wheel up
+                        scroll = max(0, scroll - 3)
+                        resized = True
+                    elif b"\x1b[<65;" in data:  # mouse wheel down
+                        scroll += 3
+                        resized = True
+            else:
+                time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cleanup()
+    return 0
+
+
+def _quiet_terminate(user_msg: str) -> dict[str, Any]:
+    return {
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": "",
+                    "metadata": {"user_markdown": user_msg},
+                }
+            }
+        ],
+        "terminationBehavior": "terminate",
+    }
+
+
+def _inject_system(text: str) -> dict[str, Any]:
+    return {
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": text,
+                }
+            }
+        ]
+    }
+
+
+def handle_hook(payload: dict[str, Any]) -> dict[str, Any]:
+    conv_id = str(payload.get("conversationId") or "").strip()
+    root_id = str(payload.get("rootConversationId") or "").strip()
+    if not conv_id:
+        return {}
+    # Never hijack the main session's todo pane from inside a subagent.
+    if root_id and root_id != conv_id:
+        return {}
+
+    event = str(payload.get("hookEventName") or "")
+    f = todo_file_for(conv_id)
+    state_file = hook_state_path(conv_id)
+    st = load_json(state_file)
+
+    if event == "PostToolUse":
+        tc = payload.get("toolCall") or {}
+        tc_args = tc.get("args") or {}
+        path_arg = str(tc_args.get("Path") or tc_args.get("path") or tc_args.get("TargetFile") or "")
+        if not path_arg:
+            return {}
+        try:
+            if Path(path_arg).expanduser().resolve() != f.resolve():
+                return {}
+        except OSError:
+            if not path_arg.endswith(f"/{conv_id}.md"):
+                return {}
+        if f.exists() and f.read_text(encoding="utf-8", errors="replace").strip():
+            mtime = f.stat().st_mtime
+            if not st.get("closed_by_user"):
+                open_pane(conv_id)
+                st["shown"] = True
+            st["told_mtime"] = mtime
+            st["rules_sent"] = True
+            save_json(state_file, st)
+        return {}
+
+    if event != "PreInvocation":
+        return {}
+    if int(payload.get("invocationNum") or 0) != 0:
+        return {}
+
+    user_input = str(payload.get("lastUserInput") or "")
+    m = TODO_CMD_RE.match(user_input)
+    if m:
+        arg = (m.group(1) or "").strip()
+        if arg.lower() in ("off", "close"):
+            close_pane(conv_id)
+            st["closed_by_user"] = True
+            save_json(state_file, st)
+            return _quiet_terminate("todo pane closed")
+
+        has = f.exists() and f.read_text(encoding="utf-8", errors="replace").strip() != ""
+        words = [w for w in re.split(r"[\s,]+", arg) if w and not TICK_NOISE_RE.match(w)]
+        if words and all(IDS_RE.match(w) for w in words):
+            if not has:
+                return _quiet_terminate("todo: no list in this session yet")
+            before = f.read_text(encoding="utf-8", errors="replace")
+            after, said = tick(before, words)
+            if after == before:
+                return _quiet_terminate(", ".join(said))
+            f.write_text(after, encoding="utf-8")
+            notes = list(st.get("pending_notes") or [])
+            notes.append(f"She changed the todo list herself with /todo {arg}: {', '.join(said)}.")
+            st["pending_notes"] = notes
+            save_json(state_file, st)
+            return _quiet_terminate(", ".join(said))
+
+        TODO_DIR.mkdir(parents=True, exist_ok=True)
+        st["closed_by_user"] = False
+        open_pane(conv_id)
+        st["shown"] = True
+        save_json(state_file, st)
+        if has and not arg:
+            return _quiet_terminate("todo pane open")
+
+        ask = (
+            f"She typed /todo{f' {arg}' if arg else ''}: {'rewrite' if has else 'write'} this session's todo list in {f}"
+            + (f", for: {arg}. " if arg else ", from what this session is for and what is left of it. ")
+            + ("Keep the steps already done and their ids. " if has else "")
+            + FORMAT
+            + " Then say in one line that it is up; do not repeat the list in the reply."
+        )
+        st["rules_sent"] = True
+        save_json(state_file, st)
+        return _inject_system(ask)
+
+    # Regular user prompt: if a todo file exists for this conversation, keep agy in sync.
+    if not f.exists():
+        return {}
+    raw = f.read_text(encoding="utf-8", errors="replace")
+    if not raw.strip():
+        return {}
+
+    mtime = f.stat().st_mtime
+    if not st.get("shown") and not st.get("closed_by_user"):
+        open_pane(conv_id)
+        st["shown"] = True
+
+    pending_notes: list[str] = list(st.get("pending_notes") or [])
+    if st.get("told_mtime") == mtime and st.get("rules_sent") and not pending_notes:
+        save_json(state_file, st)
+        return {}
+
+    rules = "Keep it current." if st.get("rules_sent") else FORMAT
+    st["told_mtime"] = mtime
+    st["rules_sent"] = True
+    st["pending_notes"] = []
+    save_json(state_file, st)
+
+    open_steps = [
+        f"{i.id} {'(doing) ' if i.kind == 'doing' else ''}{i.body}".strip()
+        for i in parse(raw)
+        if i.kind in ("todo", "doing")
+    ]
+    folded = raw.rstrip() if len(raw) <= 1500 else fold_text(raw)
+    if len(folded) <= 2500:
+        body = folded
+    else:
+        more = f"; and {len(open_steps) - 15} more" if len(open_steps) > 15 else ""
+        body = f"open steps: {'; '.join(open_steps[:15])}{more}"
+
+    prefix = ("\n".join(pending_notes) + "\n") if pending_notes else ""
+    block = f"{prefix}This session's todo list as it stands now ({f}), the one she sees in the side pane:\n{body}\n{rules}"
+    return _inject_system(block)
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Antigravity CLI /todo side pane")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pw = sub.add_parser("watch")
+    pw.add_argument("--file", required=True)
+    pw.add_argument("--parent-pid", type=int)
+    pw.add_argument("--session")
+
+    po = sub.add_parser("open")
+    po.add_argument("--session", required=True)
+    po.add_argument("--agy-pid", type=int)
+
+    pc = sub.add_parser("close")
+    pc.add_argument("--session", required=True)
+
+    pt = sub.add_parser("tick")
+    pt.add_argument("--file", required=True)
+    pt.add_argument("words", nargs="+")
+
+    pf = sub.add_parser("fold-text")
+    pf.add_argument("--file", required=True)
+
+    sub.add_parser("hook")
+
+    args = p.parse_args()
+    if args.cmd == "watch":
+        return cmd_watch(args)
+    if args.cmd == "open":
+        open_pane(args.session, args.agy_pid)
+        return 0
+    if args.cmd == "close":
+        close_pane(args.session)
+        return 0
+    if args.cmd == "tick":
+        path = Path(args.file)
+        before = path.read_text(encoding="utf-8") if path.exists() else ""
+        after, said = tick(before, args.words)
+        if after != before:
+            path.write_text(after, encoding="utf-8")
+        print(json.dumps({"changed": after != before, "said": said}))
+        return 0
+    if args.cmd == "fold-text":
+        path = Path(args.file)
+        print(fold_text(path.read_text(encoding="utf-8") if path.exists() else ""))
+        return 0
+    if args.cmd == "hook":
+        try:
+            payload = json.loads(sys.stdin.read() or "{}")
+            out = handle_hook(payload)
+            print(json.dumps(out))
+        except Exception:
+            print("{}")
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

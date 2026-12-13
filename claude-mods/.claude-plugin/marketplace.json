@@ -11,6 +11,10 @@
     {
       "name": "past-verbs",
       "source": "./past-verbs"
+    },
+    {
+      "name": "todo",
+      "source": "./todo"
     }
   ]
 }

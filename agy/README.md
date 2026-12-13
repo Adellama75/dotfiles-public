@@ -10,11 +10,12 @@ cd ~/dotfiles-public && stow --no-folding -t ~ agy
 
 ## Files
 
-- `.gemini/config/hooks.json`: registers `q-quit` (`PreInvocation`) and `agent-inbox` (`PreInvocation`, `Stop`).
+- `.gemini/config/hooks.json`: registers `q-quit` (`PreInvocation`), `agent-inbox` (`PreInvocation`, `Stop`), and `agy-todo` (`PreInvocation`, `PostToolUse`).
 - `.gemini/config/hooks/q-quit.sh`: `PreInvocation` hook. A bare `q` prompt quits
   `agy` **and closes the terminal behind it** (matching `~/.claude/hooks/q-quit.sh`).
 - `.gemini/config/hooks/agent-inbox.sh`: registers interactive `agy` sessions (`pid`, `conversationId`, `cwd`) for zero-keystroke DMs (`~/dev/ai-tooling`) and drains any queued mailbox DMs on `PreInvocation`/`Stop`.
-- `test/q-quit-test.sh`: end-to-end tests (not stowed; see `.stow-local-ignore`).
+- `.gemini/config/hooks/agy-todo.sh` + `.gemini/config/skills/todo/SKILL.md`: `/todo` side pane for `agy` (matching the Claude Code `todo` mod). Uses `~/.local/bin/agy-todo` to open a 46-column live side pane beside `agy` (tmux split or local kitty split), tick steps immediately with `/todo 3`, close with `/todo off`, and keep `agy` synced with `~/.cache/todo/<conversationId>.md`.
+- `test/q-quit-test.sh` & `test/agy-todo-test.py`: end-to-end tests (not stowed; see `.stow-local-ignore`).
 
 ## How q-quit works
 
