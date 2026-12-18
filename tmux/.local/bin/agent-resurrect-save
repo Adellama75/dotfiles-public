@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""agent-resurrect-save — tmux-resurrect post-save-layout hook for agy, codex, and claude.
+
+Wired via `@resurrect-hook-post-save-layout '~/.local/bin/agent-resurrect-save'` in ~/.tmux.conf.
+Runs on every resurrect save (tmux-boot --save and manual prefix+Ctrl-s):
+
+1. Finds every live interactive agy, codex, and claude process attached to a tmux pane tty.
+2. Resolves each agent's exact conversation UUID from its live process state:
+     agy    -> open /presence/<uuid>.lock fd (else --conversation/--resume/-r flag)
+     codex  -> open rollout-...-<uuid>.jsonl or thread-writer-locks/<uuid>.lock (else `resume <uuid>`)
+     claude -> ~/.claude/sessions/<pid>.json sessionId (else --resume/-r flag)
+3. Rewrites column 11 (full_command) of matching pane lines in the snapshot to a clean,
+   single-line resume command with only safe flags (no multi-KB `-i` prompts, no `uv` MCP
+   subprocesses when an agent is the direct pane_pid), and drops any stray continuation
+   lines produced by ps.sh for those panes.
+4. Writes `<resurrect_dir>/agents.json` mapping `<session>:<window>.<pane>` to its metadata.
+
+Usage:
+  agent-resurrect-save <resurrect_file>   rewrite snapshot in place + write agents.json
+  agent-resurrect-save -n                 dry run: inspect live tmux panes and print normalized cmds
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+UUID_PAT = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+RECORD_PREFIXES = ("pane\t", "window\t", "state\t", "grouped_session\t")
+
+AGY_BOOL_FLAGS = {
+    "--dangerously-skip-permissions",
+    "--sandbox",
+    "--remote-control",
+    "--remote-agent",
+    "--server",
+    "--no-server",
+}
+AGY_VAL_FLAGS = {
+    "--add-dir",
+    "--model",
+    "--effort",
+    "--mode",
+    "--agent",
+    "--project",
+    "--settings",
+}
+AGY_DROP_VAL_FLAGS = {
+    "-i",
+    "--prompt-interactive",
+    "-p",
+    "--print",
+    "--prompt",
+    "-r",
+    "--resume",
+    "--conversation",
+    "--input-format",
+    "--output-format",
+    "--json-schema",
+    "--print-timeout",
+    "--hub-port",
+    "--log-file",
+}
+AGY_HEADLESS_SUBCMDS = {"acp", "server", "remote-control", "mcp", "plugin", "plugins", "conversations", "models", "update", "login", "logout", "usage", "changelog", "install", "mic-serve", "help"}
+
+CODEX_BOOL_FLAGS = {
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--full-auto",
+    "--search",
+    "--no-alt-screen",
+}
+CODEX_VAL_FLAGS = {
+    "-m",
+    "--model",
+    "-p",
+    "--profile",
+    "-s",
+    "--sandbox",
+    "-a",
+    "--ask-for-approval",
+    "--enable",
+    "--disable",
+    "-c",
+    "--config",
+}
+CODEX_NON_INTERACTIVE = {
+    "app-server", "exec", "e", "review", "mcp", "queue", "login", "logout",
+    "cloud", "debug", "sandbox", "doctor", "update", "features", "completion",
+    "exec-server", "remote-control", "archive", "delete", "unarchive", "migrate-rollouts",
+}
+
+CLAUDE_BOOL_FLAGS = {
+    "--dangerously-skip-permissions",
+    "--allow-dangerously-skip-permissions",
+    "--verbose",
+    "--chrome",
+}
+CLAUDE_VAL_FLAGS = {
+    "--model",
+    "--effort",
+    "--permission-mode",
+    "--settings",
+    "--add-dir",
+    "--name",
+    "-n",
+    "--plugin-dir",
+    "--mcp-config",
+    "--agent",
+}
+CLAUDE_DROP_VAL_FLAGS = {
+    "--resume",
+    "-r",
+    "--session-id",
+    "--sdk-url",
+    "--append-system-prompt",
+    "--append-system-prompt-file",
+    "--system-prompt",
+    "--fallback-model",
+    "--allowedTools",
+    "--disallowed-tools",
+    "--input-format",
+    "--output-format",
+}
+
+
+def _tmux_args() -> list[str]:
+    tmux_env = os.environ.get("TMUX", "")
+    if tmux_env:
+        sock = tmux_env.split(",", 1)[0]
+        if sock:
+            return ["tmux", "-S", sock]
+    return ["tmux"]
+
+
+def list_tmux_panes() -> list[dict[str, Any]]:
+    res = subprocess.run(
+        [
+            *_tmux_args(),
+            "list-panes",
+            "-a",
+            "-F",
+            "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_tty}\t#{pane_pid}\t#{pane_current_path}\t#{pane_title}",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return []
+    panes = []
+    for line in res.stdout.splitlines():
+        parts = line.split("\t", 6)
+        if len(parts) < 7:
+            continue
+        sess, win, idx, tty, pid_s, cwd, title = parts
+        try:
+            ppid = int(pid_s)
+        except ValueError:
+            continue
+        panes.append(
+            {
+                "key": f"{sess}:{win}.{idx}",
+                "session": sess,
+                "window": win,
+                "index": idx,
+                "tty": tty,
+                "pane_pid": ppid,
+                "cwd": cwd,
+                "title": title,
+            }
+        )
+    return panes
+
+
+def _parent_map() -> dict[int, int]:
+    parents: dict[int, int] = {}
+    for p in glob.glob("/proc/[0-9]*"):
+        try:
+            pid = int(p[6:])
+            stat = Path(p, "stat").read_text()
+            ppid = int(stat[stat.rfind(")") + 2 :].split()[1])
+            parents[pid] = ppid
+        except (OSError, ValueError, IndexError):
+            continue
+    return parents
+
+
+def _depth_under(pid: int, ancestor: int, parents: dict[int, int]) -> int | None:
+    cur = pid
+    depth = 0
+    seen: set[int] = set()
+    while cur > 1 and cur not in seen:
+        if cur == ancestor:
+            return depth
+        seen.add(cur)
+        cur = parents.get(cur, 0)
+        depth += 1
+    return None
+
+
+def _read_fds(pid: int) -> list[str]:
+    fds: list[str] = []
+    try:
+        for name in os.listdir(f"/proc/{pid}/fd"):
+            try:
+                fds.append(os.readlink(f"/proc/{pid}/fd/{name}"))
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return fds
+
+
+def _clean_arg(s: str) -> str:
+    return s.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+
+
+def _sanitize_agy(argv: list[str], cid: str) -> tuple[list[str], str]:
+    flags: list[str] = []
+    arg_cid = ""
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            break
+        if a in AGY_BOOL_FLAGS:
+            flags.append(a)
+            i += 1
+        elif a in AGY_VAL_FLAGS and i + 1 < len(argv):
+            flags.extend([a, _clean_arg(argv[i + 1])])
+            i += 2
+        elif any(a.startswith(f + "=") for f in AGY_VAL_FLAGS):
+            flags.append(_clean_arg(a))
+            i += 1
+        elif a in ("--conversation", "--resume", "-r") and i + 1 < len(argv):
+            if UUID_RE.match(argv[i + 1]):
+                arg_cid = argv[i + 1]
+            i += 2
+        elif a.startswith(("--conversation=", "--resume=", "-r=")):
+            val = a.split("=", 1)[1]
+            if UUID_RE.match(val):
+                arg_cid = val
+            i += 1
+        elif a in AGY_DROP_VAL_FLAGS and i + 1 < len(argv):
+            i += 2
+        elif a.startswith("-"):
+            i += 1
+        else:
+            break
+    final_id = cid if UUID_RE.match(cid) else arg_cid
+    cmd = ["agy", *flags, *(["--conversation", final_id] if final_id else ["-c"])]
+    return cmd, final_id
+
+
+def _sanitize_codex(argv: list[str], tid: str) -> tuple[list[str], str]:
+    flags: list[str] = []
+    arg_tid = ""
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            break
+        if a == "resume":
+            if i + 1 < len(argv) and UUID_RE.match(argv[i + 1]):
+                arg_tid = argv[i + 1]
+            break
+        if a in CODEX_BOOL_FLAGS:
+            flags.append(a)
+            i += 1
+        elif a in CODEX_VAL_FLAGS and i + 1 < len(argv):
+            flags.extend([a, _clean_arg(argv[i + 1])])
+            i += 2
+        elif any(a.startswith(f + "=") for f in CODEX_VAL_FLAGS if f.startswith("--")):
+            flags.append(_clean_arg(a))
+            i += 1
+        elif a.startswith("-"):
+            i += 1
+        else:
+            break
+    final_id = tid if UUID_RE.match(tid) else arg_tid
+    cmd = ["codex", *flags, "resume", final_id or "--last"]
+    return cmd, final_id
+
+
+def _sanitize_claude(argv: list[str], sid: str) -> tuple[list[str], str]:
+    flags: list[str] = []
+    arg_sid = ""
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            break
+        if a in CLAUDE_BOOL_FLAGS:
+            flags.append(a)
+            i += 1
+        elif a in CLAUDE_VAL_FLAGS and i + 1 < len(argv):
+            flags.extend([a, _clean_arg(argv[i + 1])])
+            i += 2
+        elif any(a.startswith(f + "=") for f in CLAUDE_VAL_FLAGS if f.startswith("--")):
+            flags.append(_clean_arg(a))
+            i += 1
+        elif a in ("--resume", "-r") and i + 1 < len(argv):
+            if UUID_RE.match(argv[i + 1]):
+                arg_sid = argv[i + 1]
+            i += 2
+        elif a.startswith(("--resume=", "-r=")):
+            val = a.split("=", 1)[1]
+            if UUID_RE.match(val):
+                arg_sid = val
+            i += 1
+        elif a in CLAUDE_DROP_VAL_FLAGS and i + 1 < len(argv):
+            i += 2
+        elif a.startswith("-"):
+            i += 1
+        else:
+            break
+    if not flags:
+        flags = ["--dangerously-skip-permissions"]
+    final_id = sid if UUID_RE.match(sid) else arg_sid
+    cmd = ["claude", *flags, *(["--resume", final_id] if final_id else ["-c"])]
+    return cmd, final_id
+
+
+def _is_interactive_agy(argv: list[str]) -> bool:
+    for idx, a in enumerate(argv[1:], 1):
+        if a == "--":
+            break
+        if idx == 1 and a in AGY_HEADLESS_SUBCMDS:
+            return False
+        if a in ("-p", "--print", "--prompt") or a.startswith(("-p=", "--print=", "--prompt=")):
+            return False
+    return True
+
+
+def _is_interactive_codex(argv: list[str]) -> bool:
+    for a in argv[1:]:
+        if a == "--":
+            break
+        if a in CODEX_NON_INTERACTIVE:
+            return False
+    return True
+
+
+def _is_interactive_claude(argv: list[str]) -> bool:
+    for idx, a in enumerate(argv[1:], 1):
+        if a == "--":
+            break
+        if idx == 1 and a == "remote-control":
+            return False
+        if a in ("-p", "--print", "--sdk-url") or a.startswith("--sdk-url="):
+            return False
+    return True
+
+
+def _detect_agent(pid: int) -> dict[str, Any] | None:
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+        tty = os.readlink(f"/proc/{pid}/fd/0")
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    if not tty.startswith("/dev/pts/"):
+        return None
+    argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0")]
+    while argv and argv[-1] == "":
+        argv.pop()
+    if not argv:
+        return None
+
+    base = os.path.basename(exe).removesuffix(" (deleted)")
+    if base == "agy" or re.fullmatch(r"agy\.\d+\.old", base):
+        if not _is_interactive_agy(argv):
+            return None
+        fds = _read_fds(pid)
+        cid = next((m.group(1) for f in fds if (m := re.search(rf"/presence/({UUID_PAT})\.lock$", f))), "")
+        cmd, final_id = _sanitize_agy(argv, cid)
+        return {"pid": pid, "kind": "agy", "tty": tty, "id": final_id, "cmd": shlex.join(cmd)}
+
+    if base == "codex":
+        if not _is_interactive_codex(argv):
+            return None
+        fds = _read_fds(pid)
+        tid = next(
+            (m.group(1) for f in fds if (m := re.search(rf"(?:rollout-[^/]*-|thread-writer-locks/)({UUID_PAT})\.(?:jsonl|lock)$", f))),
+            "",
+        )
+        cmd, final_id = _sanitize_codex(argv, tid)
+        return {"pid": pid, "kind": "codex", "tty": tty, "id": final_id, "cmd": shlex.join(cmd)}
+
+    if "/claude/versions/" in exe or base == "claude":
+        if not _is_interactive_claude(argv):
+            return None
+        sid = ""
+        try:
+            meta = json.loads((HOME / f".claude/sessions/{pid}.json").read_text())
+            cand = str(meta.get("sessionId") or "")
+            if UUID_RE.match(cand):
+                sid = cand
+        except (OSError, ValueError):
+            pass
+        cmd, final_id = _sanitize_claude(argv, sid)
+        return {"pid": pid, "kind": "claude", "tty": tty, "id": final_id, "cmd": shlex.join(cmd)}
+
+    return None
+
+
+def collect_pane_agents() -> dict[str, dict[str, Any]]:
+    panes = list_tmux_panes()
+    if not panes:
+        return {}
+    by_tty = {p["tty"]: p for p in panes}
+    parents = _parent_map()
+
+    best: dict[str, tuple[int, dict[str, Any]]] = {}
+    for p in glob.glob("/proc/[0-9]*"):
+        try:
+            pid = int(p[6:])
+        except ValueError:
+            continue
+        info = _detect_agent(pid)
+        if not info:
+            continue
+        pane = by_tty.get(info["tty"])
+        if not pane:
+            continue
+        depth = _depth_under(pid, pane["pane_pid"], parents)
+        if depth is None:
+            continue
+        key = pane["key"]
+        prev = best.get(key)
+        # Prefer the shallowest interactive agent under pane_pid (top-level agent in the pane).
+        if prev is None or depth < prev[0]:
+            best[key] = (
+                depth,
+                {
+                    "kind": info["kind"],
+                    "id": info["id"],
+                    "cmd": info["cmd"],
+                    "cwd": pane["cwd"],
+                    "title": pane["title"],
+                },
+            )
+    return {k: v for k, (_, v) in best.items()}
+
+
+def rewrite_snapshot(snap_path: Path, agents: dict[str, dict[str, Any]]) -> None:
+    if not snap_path.is_file():
+        return
+    raw_lines = snap_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+    out: list[str] = []
+    skip_stray = False
+    changed = False
+
+    for line in raw_lines:
+        is_record = line.startswith(RECORD_PREFIXES)
+        if not is_record:
+            if skip_stray:
+                changed = True
+                continue
+            out.append(line)
+            continue
+
+        skip_stray = False
+        if line.startswith("pane\t"):
+            stripped = line.rstrip("\r\n")
+            nl = line[len(stripped) :] or "\n"
+            parts = stripped.split("\t")
+            if len(parts) >= 11:
+                key = f"{parts[1]}:{parts[2]}.{parts[5]}"
+                ag = agents.get(key)
+                if ag:
+                    new_col11 = ":" + _clean_arg(ag["cmd"])
+                    if parts[10] != new_col11 or len(parts) > 11:
+                        parts = parts[:10] + [new_col11]
+                        changed = True
+                    out.append("\t".join(parts) + nl)
+                    skip_stray = True
+                    continue
+        out.append(line)
+
+    if changed:
+        tmp = snap_path.with_suffix(snap_path.suffix + f".tmp.{os.getpid()}")
+        tmp.write_text("".join(out), encoding="utf-8")
+        os.replace(tmp, snap_path)
+
+
+def write_sidecar(resurrect_dir: Path, agents: dict[str, dict[str, Any]]) -> None:
+    sidecar = resurrect_dir / "agents.json"
+    tmp = resurrect_dir / f".agents.json.tmp.{os.getpid()}"
+    tmp.write_text(json.dumps(agents, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, sidecar)
+
+
+def main(argv: list[str]) -> int:
+    dry = "-n" in argv
+    args = [a for a in argv if a != "-n"]
+    agents = collect_pane_agents()
+
+    if dry:
+        if not agents:
+            print("no live agent panes found")
+            return 0
+        for key in sorted(agents):
+            ag = agents[key]
+            print(f"{key}\t{ag['kind']}\t{ag['id'] or '-'}\t{ag['cmd']}")
+        return 0
+
+    if not args:
+        return 0
+    snap_path = Path(args[0])
+    try:
+        rewrite_snapshot(snap_path, agents)
+        write_sidecar(snap_path.parent, agents)
+    except OSError as exc:
+        print(f"agent-resurrect-save: {exc}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

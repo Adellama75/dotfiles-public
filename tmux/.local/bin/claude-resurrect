@@ -13,12 +13,19 @@ set -u
 dry=; [ "${1:-}" = -n ] && { dry=1; shift; }
 pane=${1:-${TMUX_PANE:?run inside tmux}}
 here=$(dirname "$(readlink -f "$0")")
+rdir=${TMUX_RESURRECT_DIR:-$HOME/.local/share/tmux/resurrect}
 
-IFS=$'\t' read -r session window index cwd < <(tmux display -p -t "$pane" $'#S\t#I\t#P\t#{pane_current_path}')
+tmux_args=()
+if [ -n "${TMUX:-}" ]; then
+    sock=${TMUX%%,*}
+    [ -n "$sock" ] && tmux_args=(-S "$sock")
+fi
+
+IFS=$'\t' read -r session window index cwd < <(tmux "${tmux_args[@]}" display -p -t "$pane" $'#S\t#I\t#P\t#{pane_current_path}')
 
 # the pane's line in the save file: pane <session> <window> ... <pane index> <title> :<cwd> ... :<full command>
 title= cmd=
-save=$(readlink -f ~/.local/share/tmux/resurrect/last 2>/dev/null)
+save=$(readlink -f "$rdir/last" 2>/dev/null)
 [ -n "$save" ] && IFS=$'\t' read -r title cmd < <(awk -F'\t' -v s="$session" -v w="$window" -v p="$index" \
     '$1=="pane" && $2==s && $3==w && $6==p { print $7 "\t" substr($11,2); exit }' "$save")
 
@@ -26,13 +33,23 @@ save=$(readlink -f ~/.local/share/tmux/resurrect/last 2>/dev/null)
 # stack up across restores, and everything from the first non-flag word on: that
 # is the prompt claude was started with ("claude /follow discord x"), which would
 # be sent again into the resumed conversation.
-set -f; kept=() skip=
+uuid_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+set -f; kept=() skip= saved_sid=
 for w in ${cmd:-claude --dangerously-skip-permissions}; do
-    if [ ${#kept[@]} -eq 0 ]; then kept=("$w"); continue; fi
-    if [ -n "$skip" ]; then [ "$skip" = keep ] && kept+=("$w"); skip=; continue; fi
+    if [ ${#kept[@]} -eq 0 ]; then
+        case $w in */claude/versions/*) w=claude ;; esac
+        kept=("$w"); continue
+    fi
+    if [ -n "$skip" ]; then
+        if [ "$skip" = keep ]; then kept+=("$w")
+        elif [ "$skip" = resume ] && [[ $w =~ $uuid_re ]]; then saved_sid=$w
+        fi
+        skip=; continue
+    fi
     case $w in
         -c|--continue) ;;
-        --resume|-r|--session-id) skip=drop ;;
+        --resume|-r) skip=resume ;;
+        --session-id) skip=drop ;;
         --model|--effort|--permission-mode|--settings|--add-dir|--name|-n|--plugin-dir|--mcp-config|--agent) kept+=("$w"); skip=keep ;;
         -*) kept+=("$w") ;;
         *) break ;;
@@ -40,7 +57,14 @@ for w in ${cmd:-claude --dangerously-skip-permissions}; do
 done
 set +f; cmd=${kept[*]}
 resume=-c
-sid=$("$here/claude-session-info" "$cwd" "$title" 2>/dev/null | cut -f1)
+sid=$saved_sid
+if [ -z "$sid" ] && [ -f "$rdir/agents.json" ] && command -v jq >/dev/null 2>&1; then
+    cand=$(jq -r --arg k "$session:$window.$index" '.[$k] | select(.kind == "claude") | .id // empty' "$rdir/agents.json" 2>/dev/null || true)
+    [[ $cand =~ $uuid_re ]] && sid=$cand
+fi
+if [ -z "$sid" ]; then
+    sid=$("$here/claude-session-info" "$cwd" "$title" 2>/dev/null | cut -f1)
+fi
 [ -n "$sid" ] && resume="--resume $sid"
 
 [ -n "$dry" ] && { echo "$cmd $resume"; exit 0; }

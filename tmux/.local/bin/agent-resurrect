@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""agent-resurrect — restore an agy (Gemini) or codex tmux pane into its exact conversation.
+
+Invoked by tmux-resurrect via `@resurrect-processes` using the thin wrappers
+`agy-resurrect` and `codex-resurrect` (or directly as `agent-resurrect <agy|codex> [-n] [pane]`).
+
+Conversation ID resolution order:
+  1. Explicit conversation/thread UUID in the saved command line (written by agent-resurrect-save).
+  2. `<resurrect_dir>/agents.json` sidecar entry for `<session>:<window>.<pane>`.
+  3. Title + cwd lookup in the agent's local DB:
+       agy   -> ~/.gemini/antigravity-cli/conversation_summaries.db (stripping leading `✦ `)
+       codex -> ~/.codex/state_5.sqlite + ~/.codex/session_index.jsonl (stripping leading `◇ `)
+  4. Fallback: `agy -c` / `codex resume --last`.
+
+Always strips initial prompts (`-i`, positional prompts) and old resume flags before exec'ing.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import unquote
+
+HOME = Path.home()
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+AGY_BOOL_FLAGS = {
+    "--dangerously-skip-permissions",
+    "--sandbox",
+    "--remote-control",
+    "--remote-agent",
+    "--server",
+    "--no-server",
+}
+AGY_VAL_FLAGS = {
+    "--add-dir",
+    "--model",
+    "--effort",
+    "--mode",
+    "--agent",
+    "--project",
+    "--settings",
+}
+AGY_DROP_VAL_FLAGS = {
+    "-i",
+    "--prompt-interactive",
+    "-p",
+    "--print",
+    "--prompt",
+    "-r",
+    "--resume",
+    "--conversation",
+    "--input-format",
+    "--output-format",
+    "--json-schema",
+    "--print-timeout",
+    "--hub-port",
+    "--log-file",
+}
+
+CODEX_BOOL_FLAGS = {
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--full-auto",
+    "--search",
+    "--no-alt-screen",
+}
+CODEX_VAL_FLAGS = {
+    "-m",
+    "--model",
+    "-p",
+    "--profile",
+    "-s",
+    "--sandbox",
+    "-a",
+    "--ask-for-approval",
+    "--enable",
+    "--disable",
+    "-c",
+    "--config",
+}
+
+
+def _tmux_args() -> list[str]:
+    tmux_env = os.environ.get("TMUX", "")
+    if tmux_env:
+        sock = tmux_env.split(",", 1)[0]
+        if sock:
+            return ["tmux", "-S", sock]
+    return ["tmux"]
+
+
+def _pane_info(pane: str) -> tuple[str, str, str, str]:
+    out = subprocess.check_output(
+        [*_tmux_args(), "display-message", "-p", "-t", pane, "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_current_path}"],
+        text=True,
+    ).rstrip("\n")
+    s, w, p, cwd = out.split("\t", 3)
+    return s, w, p, cwd
+
+
+def _resurrect_dir() -> Path:
+    custom = os.environ.get("TMUX_RESURRECT_DIR")
+    if custom:
+        return Path(custom)
+    return HOME / ".local/share/tmux/resurrect"
+
+
+def _saved_pane_entry(rdir: Path, session: str, window: str, index: str) -> tuple[str, str]:
+    last = rdir / "last"
+    if not last.exists():
+        return "", ""
+    try:
+        lines = last.resolve().read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return "", ""
+    for line in lines:
+        parts = line.split("\t")
+        if len(parts) >= 11 and parts[0] == "pane" and parts[1] == session and parts[2] == window and parts[5] == index:
+            title = parts[6]
+            cmd = parts[10][1:] if parts[10].startswith(":") else parts[10]
+            return title, cmd
+    return "", ""
+
+
+def _sidecar_id(rdir: Path, kind: str, session: str, window: str, index: str) -> str:
+    sidecar = rdir / "agents.json"
+    if not sidecar.is_file():
+        return ""
+    try:
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    entry = data.get(f"{session}:{window}.{index}")
+    if isinstance(entry, dict) and entry.get("kind") == kind:
+        cid = str(entry.get("id") or "")
+        if UUID_RE.match(cid):
+            return cid
+    return ""
+
+
+def _split_cmd(cmd: str) -> list[str]:
+    if not cmd:
+        return []
+    try:
+        return shlex.split(cmd)
+    except ValueError:
+        return cmd.split()
+
+
+def _parse_agy_cmd(cmd: str) -> tuple[list[str], str]:
+    tokens = _split_cmd(cmd)
+    flags: list[str] = []
+    cid = ""
+    i = 1
+    while i < len(tokens):
+        a = tokens[i]
+        if a == "--":
+            break
+        if a in AGY_BOOL_FLAGS:
+            flags.append(a)
+            i += 1
+        elif a in AGY_VAL_FLAGS and i + 1 < len(tokens):
+            flags.extend([a, tokens[i + 1]])
+            i += 2
+        elif any(a.startswith(f + "=") for f in AGY_VAL_FLAGS):
+            flags.append(a)
+            i += 1
+        elif a in ("--conversation", "--resume", "-r") and i + 1 < len(tokens):
+            if UUID_RE.match(tokens[i + 1]):
+                cid = tokens[i + 1]
+            i += 2
+        elif a.startswith(("--conversation=", "--resume=", "-r=")):
+            val = a.split("=", 1)[1]
+            if UUID_RE.match(val):
+                cid = val
+            i += 1
+        elif a in AGY_DROP_VAL_FLAGS and i + 1 < len(tokens):
+            i += 2
+        elif a.startswith("-"):
+            i += 1
+        else:
+            break
+    return flags, cid
+
+
+def _parse_codex_cmd(cmd: str) -> tuple[list[str], str]:
+    tokens = _split_cmd(cmd)
+    flags: list[str] = []
+    tid = ""
+    i = 1
+    while i < len(tokens):
+        a = tokens[i]
+        if a == "--":
+            break
+        if a == "resume":
+            if i + 1 < len(tokens) and UUID_RE.match(tokens[i + 1]):
+                tid = tokens[i + 1]
+            break
+        if a in CODEX_BOOL_FLAGS:
+            flags.append(a)
+            i += 1
+        elif a in CODEX_VAL_FLAGS and i + 1 < len(tokens):
+            flags.extend([a, tokens[i + 1]])
+            i += 2
+        elif any(a.startswith(f + "=") for f in CODEX_VAL_FLAGS if f.startswith("--")):
+            flags.append(a)
+            i += 1
+        elif a.startswith("-"):
+            i += 1
+        else:
+            break
+    return flags, tid
+
+
+def _lookup_agy_by_title(cwd: str, title: str) -> str:
+    want = re.sub(r"^\s*[^\w\s]+\s+", "", title).strip()
+    if not want or want.lower() == "gemini":
+        return ""
+    db = HOME / ".gemini/antigravity-cli/conversation_summaries.db"
+    if not db.is_file():
+        return ""
+    norm_cwd = os.path.realpath(cwd) if cwd else ""
+    try:
+        with sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1) as conn:
+            rows = conn.execute(
+                "select conversation_id, title, workspace_uris from conversation_summaries "
+                "order by last_modified_time desc"
+            ).fetchall()
+    except sqlite3.Error:
+        return ""
+    for cid, db_title, uris_raw in rows:
+        if not cid or not UUID_RE.match(str(cid)):
+            continue
+        clean = " ".join((db_title or "").split())
+        if clean != want and clean[:60] != want:
+            continue
+        if norm_cwd and uris_raw:
+            try:
+                uris = json.loads(uris_raw)
+            except ValueError:
+                uris = []
+            paths = [os.path.realpath(unquote(u.removeprefix("file://"))) for u in uris if isinstance(u, str)]
+            if paths and norm_cwd not in paths:
+                continue
+        return str(cid)
+    return ""
+
+
+def _lookup_codex_by_title(cwd: str, title: str) -> str:
+    want = re.sub(r"^\s*[^\w\s]+\s+", "", title).strip()
+    if not want or want.lower() == "codex":
+        return ""
+    names: dict[str, str] = {}
+    try:
+        for line in (HOME / ".codex/session_index.jsonl").read_text(encoding="utf-8", errors="replace").splitlines():
+            d = json.loads(line)
+            if d.get("id") and d.get("thread_name"):
+                names[str(d["id"])] = str(d["thread_name"])
+    except (OSError, ValueError):
+        pass
+    db = HOME / ".codex/state_5.sqlite"
+    if not db.is_file():
+        return ""
+    try:
+        with sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1) as conn:
+            rows = conn.execute(
+                "select id, title, cwd from threads where cwd = ? order by updated_at desc", (cwd,)
+            ).fetchall()
+    except sqlite3.Error:
+        return ""
+    for tid, db_title, _ in rows:
+        if not tid or not UUID_RE.match(str(tid)):
+            continue
+        cand = names.get(str(tid)) or next(iter((db_title or "").strip().splitlines()), "")
+        clean = " ".join(cand.split())
+        if clean == want or clean[:60] == want:
+            return str(tid)
+    return ""
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] not in ("agy", "codex"):
+        sys.exit("usage: agent-resurrect <agy|codex> [-n] [pane]")
+    kind = argv[0]
+    rest = argv[1:]
+    dry = False
+    if rest and rest[0] == "-n":
+        dry = True
+        rest = rest[1:]
+    pane = rest[0] if rest else os.environ.get("TMUX_PANE", "")
+    if not pane:
+        sys.exit("agent-resurrect: run inside tmux or pass a pane id")
+
+    session, window, index, cwd = _pane_info(pane)
+    rdir = _resurrect_dir()
+    title, saved_cmd = _saved_pane_entry(rdir, session, window, index)
+
+    if kind == "agy":
+        flags, cid = _parse_agy_cmd(saved_cmd)
+        if not cid:
+            cid = _sidecar_id(rdir, "agy", session, window, index)
+        if not cid:
+            cid = _lookup_agy_by_title(cwd, title)
+        exec_argv = ["agy", *flags, *(["--conversation", cid] if cid else ["-c"])]
+    else:
+        flags, tid = _parse_codex_cmd(saved_cmd)
+        if not tid:
+            tid = _sidecar_id(rdir, "codex", session, window, index)
+        if not tid:
+            tid = _lookup_codex_by_title(cwd, title)
+        exec_argv = ["codex", *flags, "resume", tid or "--last"]
+
+    if dry:
+        print(shlex.join(exec_argv))
+        return 0
+    os.execvp(exec_argv[0], exec_argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
