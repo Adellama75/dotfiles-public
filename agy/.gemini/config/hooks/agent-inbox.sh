@@ -5,9 +5,9 @@
 # Always fails open with {} so agy is never blocked.
 IFS= read -r -d '' input || true
 
-# Fast-path bare "q" in pure bash so quitting doesn't pay python3 startup (~35-100ms)
-# before q-quit.sh runs.
-if [[ $input =~ \"lastUserInput\"[[:space:]]*:[[:space:]]*\"[[:space:]]*q[[:space:]]*\" ]] \
+# Fast-path bare "q", "d", "detach" in pure bash so quit/detach don't pay
+# python3 startup (~35-100ms) before q-quit.sh / d-detach.sh run.
+if [[ $input =~ \"lastUserInput\"[[:space:]]*:[[:space:]]*\"[[:space:]]*(q|d|detach)[[:space:]]*\" ]] \
    && [[ ! $input =~ \"hookEventName\"[[:space:]]*:[[:space:]]*\"Stop\" ]]; then
   printf '{}\n'
   exit 0

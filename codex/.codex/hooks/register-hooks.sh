@@ -12,6 +12,7 @@ command -v jq >/dev/null || { echo "codex register-hooks: jq not installed" >&2;
 # event|command|timeout
 hooks=(
   'UserPromptSubmit|bash ~/.codex/hooks/q-quit.sh|5'
+  'UserPromptSubmit|bash ~/.codex/hooks/d-detach.sh|5'
 )
 
 changed=0

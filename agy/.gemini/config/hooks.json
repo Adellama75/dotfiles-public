@@ -8,6 +8,15 @@
       }
     ]
   },
+  "d-detach": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "bash ~/.gemini/config/hooks/d-detach.sh",
+        "timeout": 5
+      }
+    ]
+  },
   "agent-inbox": {
     "PreInvocation": [
       {

@@ -11,6 +11,9 @@ pick changes up within 15 min. Only
 
 - `.claude/hooks/q-quit.sh`: `UserPromptSubmit` hook. A bare `q` prompt quits
   Claude Code **and closes the terminal behind it**.
+- `.claude/hooks/d-detach.sh`: `UserPromptSubmit` hook. A bare `d`, `detach`,
+  or `/detach` detaches immediately without calling the model (tmux `detach-client`
+  on cumin; `kitty-bg push` in local bare kitty on lavender).
 - `.claude/hooks/register-hooks.sh`: merges each hook into `~/.claude/settings.json`
   with jq, idempotently. To add a hook: put the script in `.claude/hooks/` and add a
   line to the `hooks=(...)` array there.

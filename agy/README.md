@@ -1,6 +1,6 @@
 # agy stow package: Antigravity CLI hooks
 
-Stows global hooks into `~/.gemini/config/` (`hooks.json` and `hooks/q-quit.sh`).
+Stows global hooks into `~/.gemini/config/` (`hooks.json`, `hooks/q-quit.sh`, `hooks/d-detach.sh`, `hooks/agent-inbox.sh`, `hooks/agy-todo.sh`).
 Unlike Claude Code, `agy` keeps hooks in a dedicated `hooks.json` separate from
 `~/.gemini/antigravity-cli/settings.json`, so no registration script is needed:
 
@@ -10,12 +10,16 @@ cd ~/dotfiles-public && stow --no-folding -t ~ agy
 
 ## Files
 
-- `.gemini/config/hooks.json`: registers `q-quit` (`PreInvocation`), `agent-inbox` (`PreInvocation`, `Stop`), and `agy-todo` (`PreInvocation`, `PostToolUse`).
+- `.gemini/config/hooks.json`: registers `q-quit` (`PreInvocation`), `d-detach` (`PreInvocation`), `agent-inbox` (`PreInvocation`, `Stop`), and `agy-todo` (`PreInvocation`, `PostToolUse`).
 - `.gemini/config/hooks/q-quit.sh`: `PreInvocation` hook. A bare `q` prompt quits
   `agy` **and closes the terminal behind it** (matching `~/.claude/hooks/q-quit.sh`).
+- `.gemini/config/hooks/d-detach.sh`: `PreInvocation` hook. A bare `d` or `detach`
+  detaches immediately without calling the model (tmux `detach-client` on cumin;
+  `kitty-bg push` in local bare kitty on lavender). Needed because `agy` 1.6+
+  intercepts `/detach` as a built-in TUI slash command for `agy server`.
 - `.gemini/config/hooks/agent-inbox.sh`: registers interactive `agy` sessions (`pid`, `conversationId`, `cwd`) for zero-keystroke DMs (`~/dev/ai-tooling`) and drains any queued mailbox DMs on `PreInvocation`/`Stop`.
 - `.gemini/config/hooks/agy-todo.sh` + `.gemini/config/skills/todo/SKILL.md`: `/todo` side pane for `agy` (matching the Claude Code `todo` mod). Uses `~/.local/bin/agy-todo` to open a 46-column live side pane beside `agy` (tmux split or local kitty split), tick steps immediately with `/todo 3`, close with `/todo off`, and keep `agy` synced with `~/.cache/todo/<conversationId>.md`.
-- `test/q-quit-test.sh` & `test/agy-todo-test.py`: end-to-end tests (not stowed; see `.stow-local-ignore`).
+- `test/q-quit-test.sh`, `test/d-detach-test.sh`, & `test/agy-todo-test.py`: end-to-end tests (not stowed; see `.stow-local-ignore`).
 
 ## How q-quit works
 

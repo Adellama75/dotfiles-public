@@ -16,8 +16,8 @@ else
     printf '{}\n'
     exit 0
   fi
-  # Skip bare "q" immediately so q-quit doesn't wait on Python.
-  if [[ $input =~ \"lastUserInput\"[[:space:]]*:[[:space:]]*\"[[:space:]]*q[[:space:]]*\" ]]; then
+  # Skip bare "q", "d", "detach" immediately so quit/detach don't wait on Python.
+  if [[ $input =~ \"lastUserInput\"[[:space:]]*:[[:space:]]*\"[[:space:]]*(q|d|detach)[[:space:]]*\" ]]; then
     printf '{}\n'
     exit 0
   fi

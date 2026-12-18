@@ -16,6 +16,7 @@ command -v jq >/dev/null || { echo "register-hooks: jq not installed" >&2; exit 
 # event  command  timeout
 hooks=(
   'UserPromptSubmit|bash ~/.claude/hooks/q-quit.sh|5'
+  'UserPromptSubmit|bash ~/.claude/hooks/d-detach.sh|5'
 )
 
 changed=0
