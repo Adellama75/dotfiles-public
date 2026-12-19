@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""ctrl+shift+h (kitty_mod+h) in kitty (see kitty.conf):
+  - If the remote scrollback overlay is already open: close it (toggle).
+  - In a local tab (or non-tmux plain ssh): run kitty's built-in show_scrollback.
+  - In a remote ssh+tmux tab (e.g. cumin-shell / agy on cumin): open an overlay
+    running `tmux-scrollback`, which pulls that tmux pane's whole scrollback
+    once over a kept-open ssh connection and pages it locally in less.
+
+Run by kitty's remote_control_script, so `kitty @` reaches the right kitty.
+Pass `--inspect-window <id>` to print the planned action as JSON without acting.
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+SSH_WITH_ARG = set("BbcDEeFIiJLlmOopQRSWw")
+KITTEN_WITH_ARG = {"--kitten"}
+STICKY_RE = re.compile(r"\btmux-sticky-attach\s+['\"]?([A-Za-z0-9._-]+)['\"]?")
+
+
+def kitty_bin() -> str:
+    return shutil.which("kitty") or os.path.expanduser("~/.local/kitty.app/bin/kitty")
+
+
+def parse_ssh_cmdline(argv: list[str]) -> dict[str, str] | None:
+    if not argv:
+        return None
+    base = os.path.basename(argv[0])
+    if base == "ssh":
+        i = 1
+    elif base == "kitten" and len(argv) >= 2 and argv[1] == "ssh":
+        i = 2
+    else:
+        return None
+
+    ssh_port = ""
+    ssh_user = ""
+    host = ""
+    n = len(argv)
+    while i < n:
+        a = argv[i]
+        if a == "--":
+            i += 1
+            if i < n:
+                host = argv[i]
+                i += 1
+            break
+        if a.startswith("--"):
+            if a in KITTEN_WITH_ARG and i + 1 < n:
+                i += 2
+            else:
+                i += 1
+            continue
+        if a.startswith("-") and len(a) >= 2:
+            flag = a[1]
+            if flag == "p":
+                if len(a) > 2:
+                    ssh_port = a[2:]
+                    i += 1
+                elif i + 1 < n:
+                    ssh_port = argv[i + 1]
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if flag == "l":
+                if len(a) > 2:
+                    ssh_user = a[2:]
+                    i += 1
+                elif i + 1 < n:
+                    ssh_user = argv[i + 1]
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if len(a) == 2 and flag in SSH_WITH_ARG and i + 1 < n:
+                i += 2
+            else:
+                i += 1
+            continue
+        host = a
+        i += 1
+        break
+
+    if not host:
+        return None
+
+    remote_str = " ".join(argv[i:])
+    m = STICKY_RE.search(remote_str)
+    client_id = m.group(1) if m else ""
+    return {
+        "host": host,
+        "ssh_port": ssh_port,
+        "ssh_user": ssh_user,
+        "client_id": client_id,
+    }
+
+
+def descendant_pids(root_pid: int) -> set[int]:
+    seen: set[int] = set()
+    queue = [root_pid]
+    while queue:
+        p = queue.pop(0)
+        if p in seen:
+            continue
+        seen.add(p)
+        for path in glob.glob(f"/proc/{p}/task/*/children"):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    for tok in f.read().split():
+                        c = int(tok)
+                        if c not in seen:
+                            queue.append(c)
+            except (OSError, ValueError):
+                continue
+    return seen
+
+
+def find_ssh_local_port(ssh_pid: int | None) -> str:
+    if not ssh_pid or not shutil.which("ss"):
+        return ""
+    pids = descendant_pids(ssh_pid)
+    if not pids:
+        return ""
+    try:
+        out = subprocess.check_output(["ss", "-Htnp"], text=True, stderr=subprocess.DEVNULL, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    pid_re = re.compile(r"pid=(" + "|".join(str(p) for p in sorted(pids)) + r"),")
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0] != "ESTAB":
+            continue
+        if pid_re.search(line):
+            local_addr = parts[3]
+            if ":" in local_addr:
+                return local_addr.rsplit(":", 1)[1]
+    return ""
+
+
+def pick_window(tree: list[dict]) -> dict | None:
+    fallback = None
+    for ow in tree:
+        for tab in ow.get("tabs", []):
+            for w in tab.get("windows", []):
+                if fallback is None:
+                    fallback = w
+                if ow.get("is_focused") and tab.get("is_focused") and w.get("is_focused"):
+                    return w
+    return fallback
+
+
+def plan_action(w: dict) -> dict:
+    win_id = w["id"]
+    if (w.get("user_vars") or {}).get("remote_scrollback") == "1":
+        return {"action": "close", "win_id": win_id}
+
+    ssh_info = None
+    ssh_pid = None
+    for fp in w.get("foreground_processes") or []:
+        parsed = parse_ssh_cmdline(fp.get("cmdline") or [])
+        if parsed:
+            ssh_info = parsed
+            ssh_pid = fp.get("pid")
+            break
+
+    if not ssh_info:
+        return {"action": "local", "win_id": win_id, "reason": "no ssh process"}
+
+    in_alt = bool(w.get("in_alternate_screen"))
+    if not ssh_info["client_id"] and not in_alt:
+        return {"action": "local", "win_id": win_id, "reason": "ssh not in alt screen"}
+
+    local_port = find_ssh_local_port(ssh_pid)
+    return {
+        "action": "remote",
+        "win_id": win_id,
+        "host": ssh_info["host"],
+        "ssh_port": ssh_info["ssh_port"],
+        "ssh_user": ssh_info["ssh_user"],
+        "client_id": ssh_info["client_id"],
+        "local_port": local_port,
+        "win_title": w.get("title") or "",
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    inspect_id = None
+    if len(argv) == 2 and argv[0] == "--inspect-window":
+        inspect_id = argv[1]
+    elif argv:
+        print("usage: kitty-scrollback [--inspect-window <win_id>]", file=sys.stderr)
+        return 2
+
+    kitty = kitty_bin()
+    match = f"id:{inspect_id}" if inspect_id else "state:focused"
+    try:
+        raw = subprocess.check_output(
+            [kitty, "@", "ls", f"--match={match}"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        tree = json.loads(raw)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 1
+
+    w = pick_window(tree)
+    if not w:
+        return 0
+
+    plan = plan_action(w)
+    if inspect_id is not None:
+        print(json.dumps(plan))
+        return 0
+
+    win_id = plan["win_id"]
+    if plan["action"] == "close":
+        subprocess.run([kitty, "@", "close-window", f"--match=id:{win_id}"], check=False)
+        return 0
+
+    if plan["action"] == "local":
+        subprocess.run(
+            [kitty, "@", "action", f"--match=id:{win_id}", "show_scrollback"],
+            check=False,
+        )
+        return 0
+
+    helper = os.path.expanduser("~/.local/bin/tmux-scrollback")
+    cmd = [helper, plan["host"], "--fallback-win-id", str(win_id)]
+    if plan["ssh_port"]:
+        cmd += ["--ssh-port", plan["ssh_port"]]
+    if plan["ssh_user"]:
+        cmd += ["--ssh-user", plan["ssh_user"]]
+    if plan["client_id"]:
+        cmd += ["--client-id", plan["client_id"]]
+    if plan["local_port"]:
+        cmd += ["--local-port", plan["local_port"]]
+    if plan["win_title"]:
+        cmd += ["--win-title", plan["win_title"]]
+
+    launch = [
+        kitty, "@", "launch",
+        f"--match=window_id:{win_id}",
+        "--type=overlay",
+        "--var", "remote_scrollback=1",
+    ]
+    listen = os.environ.get("KITTY_LISTEN_ON")
+    if listen:
+        launch += ["--env", f"KITTY_LISTEN_ON={listen}"]
+    launch += cmd
+    subprocess.run(launch, check=False)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

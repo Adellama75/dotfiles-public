@@ -1,0 +1,723 @@
+#!/usr/bin/env python3
+"""Fetch a remote tmux pane's full scrollback once over a kept-open SSH
+connection and page it locally in less (0 ms scroll/search over high-latency
+links).
+
+Typically launched by kitty's `kitty-scrollback` remote-control script on
+ctrl+shift+h (kitty_mod+h), but also works directly from the CLI:
+
+  tmux-scrollback [HOST] [--target SESSION|PANE] [--dump | --dry-run]
+  tmux-scrollback --warm [HOST]
+  tmux-scrollback --close-master [HOST]
+
+Inside less:
+  wheel / trackpad / PgUp / PgDn / j / k   scroll locally (instant)
+  ?pattern / /pattern / n / N              incremental smart-case search
+  r                                        reload fresh scrollback from remote
+  q (or ctrl+shift+h again in kitty)       close
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import gzip
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import tty
+from pathlib import Path
+
+RELOAD_EXIT_CODE = 42
+LESSKEY_CONTENT = "#command\nr quit \\052\n"  # octal 052 == 42
+ANSI_ESC_RE = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+# Executed in a single SSH round trip on the remote host.
+# Args: $1=client_id $2=local_port $3=win_title $4=explicit_target $5=dry_run $6=allow_recent
+REMOTE_SCRIPT = r'''
+set -u
+set -o pipefail
+
+client_id=$1
+local_port=$2
+win_title=$3
+explicit_target=$4
+dry_run=$5
+allow_recent=$6
+
+case "$client_id" in */*|*..*) client_id= ;; esac
+
+command -v tmux >/dev/null 2>&1 || { printf 'NO_TMUX\tno tmux binary\n'; exit 0; }
+tmux list-sessions >/dev/null 2>&1 || { printf 'NO_TMUX\tno tmux server\n'; exit 0; }
+
+TAB=$'\t'
+pane_id=
+sess_name=
+pane_w=
+pane_h=
+hist=
+alt=
+cmd=
+match_via=
+
+query_target() {
+    local t=$1 via=$2 line
+    line=$(tmux display-message -p -t "$t" \
+        "#{pane_id}${TAB}#{history_size}${TAB}#{pane_width}${TAB}#{pane_height}${TAB}#{alternate_on}${TAB}#{session_name}${TAB}#{pane_current_command}" \
+        2>/dev/null) || return 1
+    [ -n "$line" ] || return 1
+    IFS="$TAB" read -r pane_id hist pane_w pane_h alt sess_name cmd <<< "$line"
+    [ -n "$pane_id" ] || return 1
+    match_via=$via
+    return 0
+}
+
+if [ -n "$explicit_target" ]; then
+    query_target "$explicit_target" "explicit" || {
+        printf 'ERR\ttarget not found: %s\n' "$explicit_target"
+        exit 0
+    }
+else
+    clients=$(tmux list-clients -F \
+        "#{client_activity}${TAB}#{client_pid}${TAB}#{session_id}${TAB}#{pane_id}${TAB}#{history_size}${TAB}#{pane_width}${TAB}#{pane_height}${TAB}#{alternate_on}${TAB}#{session_name}${TAB}#{pane_current_command}" \
+        2>/dev/null | sort -t"$TAB" -k1,1rn || true)
+
+    # 1. Exact match by tmux-sticky-attach client id -> live client pid
+    if [ -z "$pane_id" ] && [ -n "$client_id" ] && [ -n "$clients" ]; then
+        while IFS="$TAB" read -r _act cpid _sid pid h pw ph palt sname pcmd; do
+            [ -n "$cpid" ] || continue
+            sticky=$(cat "$HOME/.cache/tmux-sticky/pid/$cpid" 2>/dev/null || true)
+            if [ "$sticky" = "$client_id" ]; then
+                sess_name=$sname; pane_id=$pid; hist=$h; pane_w=$pw; pane_h=$ph; cmd=$pcmd; alt=$palt
+                match_via="sticky-pid"
+                break
+            fi
+        done <<< "$clients"
+    fi
+
+    # 2. Exact match by SSH_CONNECTION local source port -> live client pid
+    if [ -z "$pane_id" ] && [ -n "$local_port" ] && [ -n "$clients" ]; then
+        while IFS="$TAB" read -r _act cpid _sid pid h pw ph palt sname pcmd; do
+            [ -n "$cpid" ] || continue
+            if [ -r "/proc/$cpid/environ" ] && \
+               tr '\0' '\n' < "/proc/$cpid/environ" 2>/dev/null | grep -qE "^SSH_CONNECTION=[^ ]+ ${local_port} "; then
+                sess_name=$sname; pane_id=$pid; hist=$h; pane_w=$pw; pane_h=$ph; cmd=$pcmd; alt=$palt
+                match_via="ssh-port"
+                break
+            fi
+        done <<< "$clients"
+    fi
+
+    # 3. Sticky cache file (~/.cache/tmux-sticky/<client_id>)
+    if [ -z "$pane_id" ] && [ -n "$client_id" ]; then
+        sid=$(cat "$HOME/.cache/tmux-sticky/$client_id" 2>/dev/null || true)
+        [ -n "$sid" ] && query_target "$sid" "sticky-cache" || true
+    fi
+
+    # 4. Window title first-token match against attached clients (tmux set-titles '#S  ...')
+    if [ -z "$pane_id" ] && [ -n "$win_title" ] && [ -n "$clients" ]; then
+        first_tok=${win_title%%[[:space:]]*}
+        if [ -n "$first_tok" ]; then
+            while IFS="$TAB" read -r _act _cpid _sid pid h pw ph palt sname pcmd; do
+                if [ "$sname" = "$first_tok" ]; then
+                    sess_name=$sname; pane_id=$pid; hist=$h; pane_w=$pw; pane_h=$ph; cmd=$pcmd; alt=$palt
+                    match_via="title"
+                    break
+                fi
+            done <<< "$clients"
+        fi
+    fi
+
+    # 5. Fallback to most recently active attached client only when allowed
+    #    (sticky-attach window or explicit CLI call). For a plain ssh window
+    #    whose port/title matched no tmux client, emit NO_TMUX so kitty falls
+    #    back to local show_scrollback.
+    if [ -z "$pane_id" ] && [ -n "$clients" ] && [ "$allow_recent" = 1 ]; then
+        IFS="$TAB" read -r _act _cpid _sid pane_id hist pane_w pane_h alt sess_name cmd <<< "${clients%%$'\n'*}"
+        [ -n "$pane_id" ] && match_via="recent-client"
+    fi
+fi
+
+if [ -z "$pane_id" ]; then
+    printf 'NO_TMUX\tno matching tmux client\n'
+    exit 0
+fi
+
+if [ "$dry_run" = 1 ]; then
+    printf 'OK\t%s\t%s\t%s\t%s\t%s\t%s\t%s\traw\t%s\n' \
+        "$sess_name" "$pane_id" "$hist" "$pane_w" "$pane_h" "$cmd" "$alt" "$match_via"
+    exit 0
+fi
+
+if command -v gzip >/dev/null 2>&1; then
+    printf 'OK\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tgzip\t%s\n' \
+        "$sess_name" "$pane_id" "$hist" "$pane_w" "$pane_h" "$cmd" "$alt" "$match_via"
+    tmux capture-pane -e -p -S - -E - -t "$pane_id" | gzip -1
+else
+    printf 'OK\t%s\t%s\t%s\t%s\t%s\t%s\t%s\traw\t%s\n' \
+        "$sess_name" "$pane_id" "$hist" "$pane_w" "$pane_h" "$cmd" "$alt" "$match_via"
+    tmux capture-pane -e -p -S - -E - -t "$pane_id"
+fi
+'''
+
+
+@dataclasses.dataclass
+class PaneMeta:
+    session: str
+    pane: str
+    history_size: int
+    width: int
+    height: int
+    command: str
+    alternate_on: bool
+    encoding: str
+    match_via: str
+
+
+class NoTmuxError(Exception):
+    pass
+
+
+class FetchError(Exception):
+    pass
+
+
+def control_socket_path(
+    host: str, ssh_port: str | None = None, ssh_user: str | None = None
+) -> Path:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.isdir(runtime) and os.access(runtime, os.W_OK):
+        sock_dir = Path(runtime) / "kitty-scrollback-ssh"
+    else:
+        sock_dir = Path(f"/tmp/kitty-scrollback-ssh-{os.getuid()}")
+    sock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(sock_dir, 0o700)
+    except OSError:
+        pass
+    key = f"{host}\0{ssh_port or ''}\0{ssh_user or ''}".encode("utf-8")
+    digest = hashlib.sha256(key).hexdigest()[:24]
+    return sock_dir / f"cm-{digest}"
+
+
+def ssh_target_args(
+    host: str,
+    ctl_path: str | Path,
+    ssh_port: str | None = None,
+    ssh_user: str | None = None,
+    extra_opts: list[str] | None = None,
+) -> list[str]:
+    cmd = ["ssh", "-o", f"ControlPath={ctl_path}"]
+    if extra_opts:
+        cmd.extend(extra_opts)
+    if ssh_port:
+        cmd += ["-p", ssh_port]
+    if ssh_user:
+        cmd += ["-l", ssh_user]
+    cmd.append(host)
+    return cmd
+
+
+def ssh_fetch_cmd(
+    host: str,
+    ctl_path: str | Path,
+    ssh_port: str | None = None,
+    ssh_user: str | None = None,
+) -> list[str]:
+    opts = [
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPersist=8h",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=2",
+        "-o", "ConnectTimeout=5",
+        "-o", "BatchMode=yes",
+        "-o", "ClearAllForwardings=yes",
+        "-o", "Compression=no",
+        "-T",
+    ]
+    return ssh_target_args(host, ctl_path, ssh_port, ssh_user, opts)
+
+
+def check_master(
+    host: str, ctl_path: str | Path, ssh_port: str | None = None, ssh_user: str | None = None
+) -> int | None:
+    """Return master PID if a responsive ControlMaster is running, else None."""
+    p_ctl = Path(ctl_path)
+    if "%" not in str(p_ctl) and not p_ctl.exists():
+        return None
+    cmd = ssh_target_args(host, ctl_path, ssh_port, ssh_user, ["-O", "check"])
+    try:
+        p = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=1.5
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode != 0:
+        return None
+    m = re.search(r"\(pid=(\d+)\)", p.stderr + p.stdout)
+    return int(m.group(1)) if m else -1
+
+
+def _pids_listening_on_unix_socket(sock_path: Path) -> set[int]:
+    """Find PIDs listening on a specific unix socket path via ss -xlp."""
+    pids: set[int] = set()
+    if not shutil.which("ss"):
+        return pids
+    target = str(sock_path)
+    try:
+        out = subprocess.check_output(
+            ["ss", "-Hxlp"], text=True, stderr=subprocess.DEVNULL, timeout=2
+        )
+    except (OSError, subprocess.SubprocessError):
+        return pids
+    for line in out.splitlines():
+        if target in line:
+            for m in re.finditer(r"pid=(\d+)", line):
+                pids.add(int(m.group(1)))
+    return pids
+
+
+def kill_master(
+    host: str, ctl_path: str | Path, ssh_port: str | None = None, ssh_user: str | None = None
+) -> None:
+    """Gracefully exit, or forcibly clear, an existing/wedged ControlMaster."""
+    p_ctl = Path(ctl_path)
+    pids: set[int] = set()
+    pid = check_master(host, ctl_path, ssh_port, ssh_user)
+    if pid and pid > 0:
+        pids.add(pid)
+    if "%" not in str(p_ctl) and p_ctl.exists():
+        pids |= _pids_listening_on_unix_socket(p_ctl)
+    cmd = ssh_target_args(host, ctl_path, ssh_port, ssh_user, ["-O", "exit"])
+    try:
+        subprocess.run(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for p in pids:
+        try:
+            os.kill(p, 0)
+            os.kill(p, signal.SIGTERM)
+        except OSError:
+            pass
+    if "%" not in str(p_ctl):
+        try:
+            p_ctl.unlink()
+        except OSError:
+            pass
+
+
+def strip_trailing_blank_lines(data: bytes) -> bytes:
+    if not data:
+        return b"\n"
+    lines = data.splitlines(keepends=True)
+    while len(lines) > 1:
+        if ANSI_ESC_RE.sub(b"", lines[-1]).strip():
+            break
+        lines.pop()
+    out = b"".join(lines)
+    if not out.endswith(b"\n"):
+        out += b"\n"
+    return out
+
+
+def escape_less_prompt(text: str) -> str:
+    for ch in ("\\", "%", "?", ":", "."):
+        text = text.replace(ch, "\\" + ch)
+    return text
+
+
+def build_less_prompt(meta: PaneMeta, cols: int) -> str:
+    label = escape_less_prompt(f"{meta.session} ({meta.pane})")
+    if cols >= 86:
+        return f"{label}  lines %lt-%lb/%L  ?e(END):%pb\\%.  [\\? search up  / down  r reload  q quit]"
+    if cols >= 54:
+        return f"{label}  %lt-%lb/%L ?e(END):%pb\\%.  [\\? / r q]"
+    return f"{label} %pb\\%. [\\? r q]"
+
+
+def _run_fetch_once(
+    host: str,
+    ctl_path: str,
+    ssh_port: str | None,
+    ssh_user: str | None,
+    client_id: str,
+    local_port: str,
+    win_title: str,
+    target: str,
+    dry_run: bool,
+    allow_recent: bool,
+    timeout: float,
+) -> tuple[PaneMeta, bytes]:
+    remote_args = " ".join(
+        shlex.quote(a)
+        for a in (
+            client_id,
+            local_port,
+            win_title,
+            target,
+            "1" if dry_run else "0",
+            "1" if allow_recent else "0",
+        )
+    )
+    # Pass the script inline via bash -c (not stdin) so OpenSSH ships it in the
+    # channel exec packet instead of waiting an extra round trip for stdin.
+    cmd = ssh_fetch_cmd(host, ctl_path, ssh_port, ssh_user) + [
+        f"bash -c {shlex.quote(REMOTE_SCRIPT)} _ {remote_args}"
+    ]
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "replace").strip()
+        raise FetchError(err or f"ssh exited with status {proc.returncode}")
+
+    out = proc.stdout
+    nl = out.find(b"\n")
+    if nl < 0:
+        raise FetchError("empty response from remote host")
+
+    header_line = out[:nl].decode("utf-8", "replace")
+    payload = out[nl + 1 :]
+    parts = header_line.split("\t")
+    status = parts[0] if parts else ""
+
+    if status == "NO_TMUX":
+        reason = parts[1] if len(parts) > 1 else "no tmux session"
+        raise NoTmuxError(reason)
+    if status == "ERR":
+        msg = parts[1] if len(parts) > 1 else "remote error"
+        raise FetchError(msg)
+    if status != "OK" or len(parts) < 10:
+        raise FetchError(f"unexpected header from {host}: {header_line[:120]!r}")
+
+    meta = PaneMeta(
+        session=parts[1],
+        pane=parts[2],
+        history_size=int(parts[3] or 0),
+        width=int(parts[4] or 0),
+        height=int(parts[5] or 0),
+        command=parts[6],
+        alternate_on=(parts[7] == "1"),
+        encoding=parts[8],
+        match_via=parts[9],
+    )
+    if dry_run:
+        return meta, b""
+
+    if meta.encoding == "gzip":
+        try:
+            body = gzip.decompress(payload)
+        except OSError as exc:
+            raise FetchError(f"failed to decompress scrollback: {exc}") from exc
+    else:
+        body = payload
+    return meta, body
+
+
+def fetch_scrollback(
+    host: str,
+    ctl_path: str | Path,
+    ssh_port: str | None = None,
+    ssh_user: str | None = None,
+    client_id: str = "",
+    local_port: str = "",
+    win_title: str = "",
+    target: str = "",
+    dry_run: bool = False,
+    allow_recent: bool = True,
+    timeout: float = 15.0,
+    status_cb=None,
+) -> tuple[PaneMeta, bytes]:
+    """Fetch scrollback; if a warm/wedged ControlMaster fails or stalls, reset it and retry once."""
+    p_ctl = Path(ctl_path)
+    had_socket = p_ctl.exists() if "%" not in str(p_ctl) else (
+        check_master(host, ctl_path, ssh_port, ssh_user) is not None
+    )
+    warm_timeout = min(timeout, 8.0) if had_socket else timeout
+    try:
+        return _run_fetch_once(
+            host, ctl_path, ssh_port, ssh_user,
+            client_id, local_port, win_title, target, dry_run, allow_recent, warm_timeout,
+        )
+    except (FetchError, subprocess.TimeoutExpired) as exc:
+        if not had_socket:
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise FetchError(f"timed out after {timeout:.0f}s connecting to {host}") from exc
+            raise
+        if status_cb:
+            status_cb(f"Reconnecting to {host}…")
+        kill_master(host, ctl_path, ssh_port, ssh_user)
+        try:
+            return _run_fetch_once(
+                host, ctl_path, ssh_port, ssh_user,
+                client_id, local_port, win_title, target, dry_run, allow_recent, timeout,
+            )
+        except subprocess.TimeoutExpired as exc2:
+            raise FetchError(f"timed out after {timeout:.0f}s reconnecting to {host}") from exc2
+
+
+def warm_master(
+    host: str,
+    ctl_path: str,
+    ssh_port: str | None = None,
+    ssh_user: str | None = None,
+    timeout: float = 10.0,
+) -> None:
+    if check_master(host, ctl_path, ssh_port, ssh_user) is not None:
+        return
+    cmd = ssh_fetch_cmd(host, ctl_path, ssh_port, ssh_user) + ["true"]
+    p = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+    )
+    if p.returncode != 0:
+        raise FetchError(p.stderr.strip() or f"ssh exited with status {p.returncode}")
+
+
+def trigger_kitty_local_scrollback(win_id: str) -> None:
+    """Spawn kitty's built-in show_scrollback on win_id after this overlay exits."""
+    kitty_bin = shutil.which("kitty") or os.path.expanduser("~/.local/kitty.app/bin/kitty")
+    listen = os.environ.get("KITTY_LISTEN_ON", "")
+    args = [kitty_bin, "@"]
+    if listen:
+        args += ["--to", listen]
+    args += ["action", f"--match=id:{win_id}", "show_scrollback"]
+    # Delay slightly so this overlay closes cleanly before show_scrollback opens.
+    quoted = " ".join(shlex.quote(a) for a in args)
+    subprocess.Popen(
+        ["sh", "-c", f"sleep 0.05; exec {quoted}"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def set_terminal_title(title: str) -> None:
+    if sys.stdout.isatty():
+        sys.stdout.write(f"\x1b]2;{title}\x07")
+        sys.stdout.flush()
+
+
+def write_status(msg: str) -> None:
+    if sys.stderr.isatty():
+        sys.stderr.write(f"\r\x1b[2K\x1b[2m{msg}\x1b[0m")
+        sys.stderr.flush()
+
+
+def read_single_key() -> str:
+    if not sys.stdin.isatty():
+        return "q"
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        ch = os.read(fd, 1)
+        return ch.decode("utf-8", "replace")
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def run_less(content_path: Path, lesskey_path: Path, meta: PaneMeta) -> int:
+    cols = shutil.get_terminal_size((100, 30)).columns
+    prompt = build_less_prompt(meta, cols)
+    env = os.environ.copy()
+    env.pop("LESS", None)
+    env.pop("LESSOPEN", None)
+    env.pop("LESSCLOSE", None)
+    env["LESSKEYIN"] = str(lesskey_path)
+    cmd = [
+        "less",
+        "+G",
+        "-R",
+        "-i",
+        "--incsearch",
+        "-j4",
+        f"-P{prompt}",
+        str(content_path),
+    ]
+    return subprocess.run(cmd, env=env).returncode
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Pull a remote tmux pane's scrollback once over a kept-open SSH connection and page it locally."
+    )
+    ap.add_argument("host", nargs="?", default="cumin", help="SSH host (default: cumin)")
+    ap.add_argument("--ssh-port", default=None, help="SSH port (-p)")
+    ap.add_argument("--ssh-user", default=None, help="SSH user (-l)")
+    ap.add_argument("--client-id", default="", help="tmux-sticky-attach client id")
+    ap.add_argument("--local-port", default="", help="Local TCP port of interactive ssh")
+    ap.add_argument("--win-title", default="", help="Kitty window title hint")
+    ap.add_argument("--target", default="", help="Explicit tmux session or pane target")
+    ap.add_argument("--fallback-win-id", default="", help="Kitty window id for local show_scrollback fallback on NO_TMUX")
+    ap.add_argument("--warm", action="store_true", help="Open/verify persistent SSH connection and exit")
+    ap.add_argument("--close-master", action="store_true", help="Close persistent SSH connection and exit")
+    ap.add_argument("--dry-run", action="store_true", help="Resolve pane and print metadata JSON")
+    ap.add_argument("--dump", action="store_true", help="Write fetched scrollback to stdout and exit")
+    ap.add_argument("--no-strip-trailing", action="store_true", help="Keep trailing blank lines")
+    ap.add_argument("--timeout", type=float, default=15.0, help="SSH fetch timeout in seconds")
+    args = ap.parse_args(argv)
+
+    ctl_path = control_socket_path(args.host, args.ssh_port, args.ssh_user)
+    allow_recent = bool(args.client_id) or not bool(args.fallback_win_id)
+
+    if args.close_master:
+        kill_master(args.host, ctl_path, args.ssh_port, args.ssh_user)
+        return 0
+
+    if args.warm:
+        try:
+            warm_master(args.host, ctl_path, args.ssh_port, args.ssh_user, timeout=args.timeout)
+        except (FetchError, subprocess.TimeoutExpired) as exc:
+            print(f"tmux-scrollback: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
+    if args.dry_run:
+        try:
+            meta, _ = fetch_scrollback(
+                args.host, ctl_path, args.ssh_port, args.ssh_user,
+                args.client_id, args.local_port, args.win_title, args.target,
+                dry_run=True, allow_recent=allow_recent, timeout=args.timeout,
+            )
+        except NoTmuxError as exc:
+            print(json.dumps({"status": "no_tmux", "reason": str(exc)}))
+            return 2
+        except FetchError as exc:
+            print(f"tmux-scrollback: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({"status": "ok", **dataclasses.asdict(meta)}))
+        return 0
+
+    if args.dump:
+        try:
+            _, body = fetch_scrollback(
+                args.host, ctl_path, args.ssh_port, args.ssh_user,
+                args.client_id, args.local_port, args.win_title, args.target,
+                dry_run=False, allow_recent=allow_recent, timeout=args.timeout,
+            )
+        except (NoTmuxError, FetchError) as exc:
+            print(f"tmux-scrollback: {exc}", file=sys.stderr)
+            return 1
+        if not args.no_strip_trailing:
+            body = strip_trailing_blank_lines(body)
+        sys.stdout.buffer.write(body)
+        return 0
+
+    # Interactive pager mode (kitty overlay or terminal).
+    tmpdir = Path(tempfile.mkdtemp(prefix="tmux-scrollback-"))
+    os.chmod(tmpdir, 0o700)
+    cleaned = False
+
+    def cleanup(*_a) -> None:
+        nonlocal cleaned
+        if not cleaned:
+            cleaned = True
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def handle_term(signum, _frame) -> None:
+        cleanup()
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGHUP, handle_term)
+    signal.signal(signal.SIGTERM, handle_term)
+
+    content_path = tmpdir / "scrollback.ansi"
+    lesskey_path = tmpdir / "lesskey"
+    lesskey_path.write_text(LESSKEY_CONTENT, encoding="utf-8")
+
+    last_meta: PaneMeta | None = None
+    first = True
+    set_terminal_title(f"scrollback ({args.host})")
+    try:
+        while True:
+            if first:
+                write_status(f"Fetching scrollback from {args.host}…")
+            elif last_meta is not None:
+                write_status(f"Reloading {last_meta.session} ({last_meta.pane}) from {args.host}…")
+            else:
+                write_status(f"Fetching scrollback from {args.host}…")
+
+            try:
+                meta, body = fetch_scrollback(
+                    args.host, ctl_path, args.ssh_port, args.ssh_user,
+                    args.client_id, args.local_port, args.win_title, args.target,
+                    dry_run=False, allow_recent=allow_recent, timeout=args.timeout,
+                    status_cb=write_status,
+                )
+            except NoTmuxError as exc:
+                if args.fallback_win_id and first:
+                    trigger_kitty_local_scrollback(args.fallback_win_id)
+                    return 0
+                sys.stderr.write(f"\r\x1b[2KNo tmux pane on {args.host}: {exc}\nPress any key to close.")
+                sys.stderr.flush()
+                read_single_key()
+                return 0
+            except FetchError as exc:
+                if last_meta is not None and content_path.exists():
+                    sys.stderr.write(
+                        f"\r\x1b[2KReload failed: {exc}\n"
+                        "Press r to retry, Enter to return to previous scrollback, q to quit."
+                    )
+                    sys.stderr.flush()
+                    k = read_single_key()
+                    if k == "r":
+                        continue
+                    if k in ("\r", "\n"):
+                        rc = run_less(content_path, lesskey_path, last_meta)
+                        if rc == RELOAD_EXIT_CODE:
+                            continue
+                        return 0
+                    return 0
+                sys.stderr.write(
+                    f"\r\x1b[2KCould not fetch scrollback from {args.host}: {exc}\n"
+                    "Press r to retry, or any other key to close."
+                )
+                sys.stderr.flush()
+                if read_single_key() == "r":
+                    continue
+                return 1
+            except KeyboardInterrupt:
+                return 0
+
+            first = False
+            last_meta = meta
+            if not args.no_strip_trailing:
+                body = strip_trailing_blank_lines(body)
+            content_path.write_bytes(body)
+            set_terminal_title(f"scrollback: {meta.session} ({meta.pane})")
+
+            # Clear the transient status line before entering less.
+            if sys.stderr.isatty():
+                sys.stderr.write("\r\x1b[2K")
+                sys.stderr.flush()
+
+            rc = run_less(content_path, lesskey_path, meta)
+            if rc == RELOAD_EXIT_CODE:
+                continue
+            return 0
+    finally:
+        cleanup()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
