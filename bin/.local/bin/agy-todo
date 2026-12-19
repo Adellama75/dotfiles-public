@@ -806,10 +806,133 @@ def close_pane(session_id: str) -> bool:
     return closed
 
 
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _find_agy_pid_for_session(session_id: str) -> int | None:
+    """Find a live interactive agy PID holding presence/<session_id>.lock."""
+    if not session_id:
+        return None
+    needle = f"/presence/{session_id}.lock"
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            continue
+        base = os.path.basename(exe).removesuffix(" (deleted)")
+        if not (base == "agy" or re.fullmatch(r"agy\.\d+\.old", base)):
+            continue
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        for fd_name in fds:
+            try:
+                if os.readlink(f"/proc/{pid}/fd/{fd_name}").endswith(needle):
+                    if is_interactive_agy(pid):
+                        return pid
+            except OSError:
+                continue
+    return None
+
+
+def _discover_kitty_socket() -> str:
+    if os.environ.get("KITTY_LISTEN_ON"):
+        return os.environ["KITTY_LISTEN_ON"]
+    user = os.environ.get("USER", "")
+    kpid = os.environ.get("KITTY_PID", "")
+    if kpid:
+        cand = Path(f"/tmp/kitty-{user}-{kpid}")
+        if cand.exists():
+            return f"unix:{cand}"
+    socks = sorted(Path("/tmp").glob(f"kitty-{user}-*"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if socks:
+        return f"unix:{socks[0]}"
+    return ""
+
+
+def _register_watch_pane(session_id: str, agy_pid: int | None) -> tuple[str, str]:
+    """Record this live watch pane in .panes/<session_id>.json so open_pane won't duplicate it."""
+    pstate = pane_state_path(session_id)
+    tmux_pane = os.environ.get("TMUX_PANE", "")
+    tmux_env = os.environ.get("TMUX", "")
+    if tmux_pane and tmux_env and shutil.which("tmux"):
+        parent_pane = ""
+        if agy_pid is not None:
+            try:
+                agy_tty = os.readlink(f"/proc/{agy_pid}/fd/0")
+                r = subprocess.run(
+                    ["tmux", "list-panes", "-s", "-t", tmux_pane, "-F", "#{pane_id}\t#{pane_tty}"],
+                    capture_output=True,
+                    text=True,
+                )
+                for line in r.stdout.splitlines():
+                    parts = line.split("\t", 1)
+                    if len(parts) == 2 and parts[1] == agy_tty:
+                        parent_pane = parts[0]
+                        break
+            except OSError:
+                pass
+        if parent_pane:
+            subprocess.run(
+                ["tmux", "set-option", "-p", "-t", tmux_pane, "@agy_todo_for", parent_pane],
+                capture_output=True,
+            )
+        subprocess.run(["tmux", "select-pane", "-t", tmux_pane, "-T", "TODO"], capture_output=True)
+        save_json(
+            pstate,
+            {
+                "backend": "tmux",
+                "target": tmux_pane,
+                "parent_pane": parent_pane,
+                "tmux": tmux_env,
+                "agy_pid": agy_pid,
+            },
+        )
+        return "tmux", tmux_pane
+
+    kitty_win = os.environ.get("KITTY_WINDOW_ID", "")
+    if kitty_win and not (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT")):
+        listen = _discover_kitty_socket()
+        if listen:
+            save_json(
+                pstate,
+                {
+                    "backend": "kitty",
+                    "target": kitty_win,
+                    "kitty_listen_on": listen,
+                    "agy_pid": agy_pid,
+                },
+            )
+            return "kitty", kitty_win
+    return "", ""
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
     path = Path(args.file)
     parent_pid: int | None = args.parent_pid
     session_id: str | None = args.session
+
+    # Restored pane handling: if launched without --parent-pid (or with a stale dead
+    # --parent-pid from before a reboot) for a real conversation UUID, stay open while
+    # the restored agy starts up (up to 90s), bind to its new PID, and register this
+    # pane in .panes/<session_id>.json so open_pane doesn't open a duplicate.
+    wait_for_session = False
+    wait_deadline = 0.0
+    my_target = ""
+    if session_id and _UUID_RE.match(session_id):
+        if parent_pid is None or not pid_alive(parent_pid):
+            parent_pid = None
+            wait_for_session = True
+            wait_deadline = time.monotonic() + 90.0
+            _, my_target = _register_watch_pane(session_id, None)
 
     fd = sys.stdin.fileno()
     is_tty = os.isatty(fd)
@@ -831,6 +954,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     last_mtime: float | None = -1.0
     last_raw = ""
     last_size = (0, 0)
+    last_probe = 0.0
 
     def cleanup() -> None:
         if is_tty and old_tty is not None:
@@ -844,7 +968,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
             try:
                 pstate = pane_state_path(session_id)
                 info = load_json(pstate)
-                if info and info.get("agy_pid") == parent_pid:
+                if info and (
+                    (parent_pid is not None and info.get("agy_pid") == parent_pid)
+                    or (my_target and str(info.get("target") or "") == my_target)
+                ):
                     pstate.unlink(missing_ok=True)
             except Exception:
                 pass
@@ -857,7 +984,18 @@ def cmd_watch(args: argparse.Namespace) -> int:
         sys.stdout.flush()
 
         while True:
-            if parent_pid is not None and not pid_alive(parent_pid):
+            if wait_for_session and parent_pid is None and session_id:
+                now = time.monotonic()
+                if now - last_probe >= 1.0:
+                    last_probe = now
+                    found = _find_agy_pid_for_session(session_id)
+                    if found is not None:
+                        parent_pid = found
+                        wait_for_session = False
+                        _, my_target = _register_watch_pane(session_id, parent_pid)
+                    elif now >= wait_deadline:
+                        break
+            elif parent_pid is not None and not pid_alive(parent_pid):
                 break
 
             try:
@@ -1046,7 +1184,7 @@ def handle_hook(payload: dict[str, Any]) -> dict[str, Any]:
         return {}
 
     mtime = f.stat().st_mtime
-    if not st.get("shown") and not st.get("closed_by_user"):
+    if not st.get("closed_by_user"):
         open_pane(conv_id)
         st["shown"] = True
 

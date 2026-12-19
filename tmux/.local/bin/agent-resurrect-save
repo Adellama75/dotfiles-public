@@ -34,7 +34,20 @@ from typing import Any
 HOME = Path.home()
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 UUID_PAT = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+FH_SID_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]+$")
 RECORD_PREFIXES = ("pane\t", "window\t", "state\t", "grouped_session\t")
+
+FREEHAND_VAL_FLAGS = {
+    "--model",
+    "--effort",
+    "--provider",
+    "--api-base",
+    "--api-key-env",
+}
+FREEHAND_NON_INTERACTIVE = {
+    "login", "logout", "status", "models", "sessions", "trace",
+    "skills", "mcp", "web", "stats", "doctor", "gc", "update", "check",
+}
 
 AGY_BOOL_FLAGS = {
     "--dangerously-skip-permissions",
@@ -359,6 +372,156 @@ def _is_interactive_claude(argv: list[str]) -> bool:
     return True
 
 
+def _pid_start_ticks(pid: int) -> str:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat[stat.rfind(")") + 2 :].split()[19]
+    except (OSError, ValueError, IndexError):
+        return ""
+
+
+def _freehand_rest(argv: list[str]) -> list[str] | None:
+    if not argv:
+        return None
+    b0 = os.path.basename(argv[0])
+    if b0 == "freehand":
+        return argv[1:]
+    if b0.startswith("python") and len(argv) >= 2 and os.path.basename(argv[1]) == "freehand":
+        return argv[2:]
+    return None
+
+
+def _is_interactive_freehand(argv: list[str]) -> bool:
+    rest = _freehand_rest(argv)
+    if rest is None:
+        return False
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--":
+            break
+        if a in ("-p", "--print", "--json", "--version", "-h", "--help") or a.startswith(("-p=", "--print=")):
+            return False
+        if a in ("--resume", *FREEHAND_VAL_FLAGS):
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        if a in FREEHAND_NON_INTERACTIVE:
+            return False
+        i += 1
+    return True
+
+
+def _lookup_freehand_sid(pid: int, rest: list[str]) -> str:
+    ticks = _pid_start_ticks(pid)
+    rec = HOME / f".cache/freehand-sessions/pid-{pid}.json"
+    if ticks and rec.is_file():
+        try:
+            d = json.loads(rec.read_text(encoding="utf-8"))
+            sid = str(d.get("session") or "")
+            if str(d.get("start_ticks") or "") == ticks and FH_SID_RE.match(sid):
+                return sid
+        except (OSError, ValueError):
+            pass
+    for idx, a in enumerate(rest):
+        if a == "--resume" and idx + 1 < len(rest) and FH_SID_RE.match(rest[idx + 1]):
+            return rest[idx + 1]
+        if a.startswith("--resume="):
+            val = a.split("=", 1)[1]
+            if FH_SID_RE.match(val):
+                return val
+    try:
+        cwd = os.path.realpath(os.readlink(f"/proc/{pid}/cwd"))
+    except OSError:
+        return ""
+    sroot = Path(os.environ.get("FREEHAND_HOME", str(HOME / ".freehand"))) / "sessions"
+    if not sroot.is_dir():
+        return ""
+    best: tuple[tuple[int, float], str] | None = None
+    for d in sroot.iterdir():
+        if not d.is_dir() or not FH_SID_RE.match(d.name):
+            continue
+        sj = d / "session.json"
+        if not sj.is_file():
+            continue
+        try:
+            meta = json.loads(sj.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not meta.get("interactive") or os.path.realpath(str(meta.get("cwd") or "")) != cwd:
+            continue
+        mpath = d / ".state/meta.json"
+        try:
+            mtime = mpath.stat().st_mtime if mpath.is_file() else sj.stat().st_mtime
+        except OSError:
+            continue
+        key = (1 if (d / "transcript.json").is_file() else 0, mtime)
+        if best is None or key > best[0]:
+            best = (key, d.name)
+    return best[1] if best else ""
+
+
+def _sanitize_freehand(rest: list[str], sid: str) -> tuple[list[str], str]:
+    flags: list[str] = []
+    arg_sid = ""
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--":
+            break
+        if a in FREEHAND_VAL_FLAGS and i + 1 < len(rest):
+            flags.extend([a, _clean_arg(rest[i + 1])])
+            i += 2
+        elif any(a.startswith(f + "=") for f in FREEHAND_VAL_FLAGS):
+            flags.append(_clean_arg(a))
+            i += 1
+        elif a == "--resume" and i + 1 < len(rest):
+            if FH_SID_RE.match(rest[i + 1]):
+                arg_sid = rest[i + 1]
+            i += 2
+        elif a.startswith("--resume="):
+            val = a.split("=", 1)[1]
+            if FH_SID_RE.match(val):
+                arg_sid = val
+            i += 1
+        elif a.startswith("-"):
+            i += 1
+        else:
+            break
+    final_id = sid if FH_SID_RE.match(sid) else arg_sid
+    cmd = ["freehand", *flags, *(["--resume", final_id] if final_id else ["-c"])]
+    return cmd, final_id
+
+
+def _sanitize_agy_todo(argv: list[str]) -> list[str] | None:
+    if not argv:
+        return None
+    b0 = os.path.basename(argv[0])
+    if b0 == "agy-todo":
+        rest = argv[1:]
+    elif b0.startswith("python") and len(argv) >= 2 and os.path.basename(argv[1]) == "agy-todo":
+        rest = argv[2:]
+    else:
+        return None
+    if not rest or rest[0] != "watch":
+        return None
+    out = ["agy-todo", "watch"]
+    i = 1
+    while i < len(rest):
+        a = rest[i]
+        if a == "--parent-pid" and i + 1 < len(rest):
+            i += 2
+            continue
+        if a.startswith("--parent-pid="):
+            i += 1
+            continue
+        out.append(_clean_arg(a))
+        i += 1
+    return out
+
+
 def _detect_agent(pid: int) -> dict[str, Any] | None:
     try:
         exe = os.readlink(f"/proc/{pid}/exe")
@@ -373,6 +536,16 @@ def _detect_agent(pid: int) -> dict[str, Any] | None:
         argv.pop()
     if not argv:
         return None
+
+    todo_cmd = _sanitize_agy_todo(argv)
+    if todo_cmd is not None:
+        return {"pid": pid, "kind": "agy-todo", "tty": tty, "id": "", "cmd": shlex.join(todo_cmd)}
+
+    fh_rest = _freehand_rest(argv)
+    if fh_rest is not None and _is_interactive_freehand(argv):
+        sid = _lookup_freehand_sid(pid, fh_rest)
+        cmd, final_id = _sanitize_freehand(fh_rest, sid)
+        return {"pid": pid, "kind": "freehand", "tty": tty, "id": final_id, "cmd": shlex.join(cmd)}
 
     base = os.path.basename(exe).removesuffix(" (deleted)")
     if base == "agy" or re.fullmatch(r"agy\.\d+\.old", base):

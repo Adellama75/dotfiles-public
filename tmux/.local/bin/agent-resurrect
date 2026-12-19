@@ -28,6 +28,15 @@ from urllib.parse import unquote
 
 HOME = Path.home()
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+FH_SID_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]+$")
+
+FREEHAND_VAL_FLAGS = {
+    "--model",
+    "--effort",
+    "--provider",
+    "--api-base",
+    "--api-key-env",
+}
 
 AGY_BOOL_FLAGS = {
     "--dangerously-skip-permissions",
@@ -138,7 +147,8 @@ def _sidecar_id(rdir: Path, kind: str, session: str, window: str, index: str) ->
     entry = data.get(f"{session}:{window}.{index}")
     if isinstance(entry, dict) and entry.get("kind") == kind:
         cid = str(entry.get("id") or "")
-        if UUID_RE.match(cid):
+        pat = FH_SID_RE if kind == "freehand" else UUID_RE
+        if pat.match(cid):
             return cid
     return ""
 
@@ -283,9 +293,78 @@ def _lookup_codex_by_title(cwd: str, title: str) -> str:
     return ""
 
 
+def _parse_freehand_cmd(cmd: str) -> tuple[list[str], str]:
+    tokens = _split_cmd(cmd)
+    if not tokens:
+        return [], ""
+    b0 = os.path.basename(tokens[0])
+    start = 2 if (b0.startswith("python") and len(tokens) >= 2 and os.path.basename(tokens[1]) == "freehand") else 1
+    flags: list[str] = []
+    sid = ""
+    i = start
+    while i < len(tokens):
+        a = tokens[i]
+        if a == "--":
+            break
+        if a in FREEHAND_VAL_FLAGS and i + 1 < len(tokens):
+            flags.extend([a, tokens[i + 1]])
+            i += 2
+        elif any(a.startswith(f + "=") for f in FREEHAND_VAL_FLAGS):
+            flags.append(a)
+            i += 1
+        elif a == "--resume" and i + 1 < len(tokens):
+            if FH_SID_RE.match(tokens[i + 1]):
+                sid = tokens[i + 1]
+            i += 2
+        elif a.startswith("--resume="):
+            val = a.split("=", 1)[1]
+            if FH_SID_RE.match(val):
+                sid = val
+            i += 1
+        elif a.startswith("-"):
+            i += 1
+        else:
+            break
+    return flags, sid
+
+
+def _lookup_freehand_by_title(cwd: str, title: str) -> str:
+    want = re.sub(r"^\s*[^\w\s]+\s+", "", title).strip()
+    if not want or want.lower() == "freehand":
+        return ""
+    sroot = Path(os.environ.get("FREEHAND_HOME", str(HOME / ".freehand"))) / "sessions"
+    if not sroot.is_dir():
+        return ""
+    norm_cwd = os.path.realpath(cwd) if cwd else ""
+    best: tuple[float, str] | None = None
+    for d in sroot.iterdir():
+        if not d.is_dir() or not FH_SID_RE.match(d.name):
+            continue
+        sj = d / "session.json"
+        if not sj.is_file():
+            continue
+        try:
+            meta = json.loads(sj.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if norm_cwd and os.path.realpath(str(meta.get("cwd") or "")) != norm_cwd:
+            continue
+        clean = " ".join(str(meta.get("title") or "").split())
+        if clean != want and clean[:60] != want:
+            continue
+        mpath = d / ".state/meta.json"
+        try:
+            mtime = mpath.stat().st_mtime if mpath.is_file() else sj.stat().st_mtime
+        except OSError:
+            continue
+        if best is None or mtime > best[0]:
+            best = (mtime, d.name)
+    return best[1] if best else ""
+
+
 def main(argv: list[str]) -> int:
-    if not argv or argv[0] not in ("agy", "codex"):
-        sys.exit("usage: agent-resurrect <agy|codex> [-n] [pane]")
+    if not argv or argv[0] not in ("agy", "codex", "freehand"):
+        sys.exit("usage: agent-resurrect <agy|codex|freehand> [-n] [pane]")
     kind = argv[0]
     rest = argv[1:]
     dry = False
@@ -307,13 +386,20 @@ def main(argv: list[str]) -> int:
         if not cid:
             cid = _lookup_agy_by_title(cwd, title)
         exec_argv = ["agy", *flags, *(["--conversation", cid] if cid else ["-c"])]
-    else:
+    elif kind == "codex":
         flags, tid = _parse_codex_cmd(saved_cmd)
         if not tid:
             tid = _sidecar_id(rdir, "codex", session, window, index)
         if not tid:
             tid = _lookup_codex_by_title(cwd, title)
         exec_argv = ["codex", *flags, "resume", tid or "--last"]
+    else:
+        flags, sid = _parse_freehand_cmd(saved_cmd)
+        if not sid:
+            sid = _sidecar_id(rdir, "freehand", session, window, index)
+        if not sid:
+            sid = _lookup_freehand_by_title(cwd, title)
+        exec_argv = ["freehand", *flags, *(["--resume", sid] if sid else ["-c"])]
 
     if dry:
         print(shlex.join(exec_argv))
