@@ -8,6 +8,20 @@
 #                         Esc to close it).
 # Run by kitty's remote_control_script, so `kitty @` reaches the right kitty.
 win="--match=state:focused"
+# If the seamless remote scroll view overlay is open over a cumin agy tab, close
+# it first so ctrl+a F lands on the underlying tmux pane.
+is_scroll_view=$(kitty @ ls "$win" | python3 -c '
+import json, sys
+for ow in json.load(sys.stdin):
+    for tab in ow.get("tabs", []):
+        for w in tab.get("windows", []):
+            if (w.get("user_vars") or {}).get("remote_scroll_view") == "1":
+                print("1"); sys.exit(0)
+')
+if [ -n "$is_scroll_view" ]; then
+    kitty @ close-window "$win"
+    sleep 0.03
+fi
 pid=$(kitty @ ls "$win" | python3 -c '
 import glob, json, os, re, sys
 from pathlib import Path

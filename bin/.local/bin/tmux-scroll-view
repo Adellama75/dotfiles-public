@@ -1,0 +1,582 @@
+#!/usr/bin/env python3
+"""Chromeless native-feel local scrollback viewer launched as a kitty overlay
+by `tmux-scroll-proxy` on wheel-up in a remote tmux pane.
+
+Design goals:
+  - Matches kitty's native scrollback UX (no pager chrome, no manual close key):
+      * Trackpad / mouse wheel / PgUp / PgDn / Up / Down / Home / End scroll at 0 ms
+      * Mouse stays ungrabbed so plain click-drag selects & copies natively
+        (`copy_on_select clipboard`) and Ctrl+click opens links
+      * Scrolling back down to offset 0 exits seamlessly to the live pane
+      * Esc exits cleanly without sending Esc to the remote app
+      * Typing any normal key (or pasting) immediately forwards those exact bytes
+        to `tmux-scroll-proxy` -> ssh and exits, so the first keystroke is never lost
+  - Matches tmux copy-mode visually:
+      * Exact pane lines & ANSI colors rendered atomically (DEC 2026 sync output)
+      * Sibling split panes (e.g. /todo) stay visibly painted in place
+      * Subtle Catppuccin Mocha `[offset/total]` pill top-right (with `↓` if live
+        output arrived underneath while scrolled up)
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import sys
+import termios
+import tty
+import unicodedata
+from pathlib import Path
+
+ANSI_CSI_RE = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]")
+SGR_MOUSE_RE = re.compile(rb"^\x1b\[<(\d+);(\d+);(\d+)([Mm])")
+CSI_ANY_RE = re.compile(rb"^\x1b\[[0-9;?]*[ -/]*[@-~]")
+SS3_ANY_RE = re.compile(rb"^\x1bO[@-~]")
+
+# Catppuccin Mocha matching ~/.tmux.conf mode-style / pane-border-style
+BADGE_STYLE = b"\x1b[0;38;2;205;214;244;48;2;69;71;90m"
+BADGE_ARROW_STYLE = b"\x1b[38;2;137;180;250m"
+BADGE_FG_RESTORE = b"\x1b[38;2;205;214;244m"
+BORDER_STYLE = b"\x1b[0;38;2;49;50;68m"
+
+
+def visible_width(ansi_line: bytes) -> int:
+    plain = ANSI_CSI_RE.sub(b"", ansi_line).decode("utf-8", "replace")
+    if plain.isascii():
+        return len(plain)
+    w = 0
+    for ch in plain:
+        cp = ord(ch)
+        if cp < 0x20 or (0x7F <= cp <= 0x9F):
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("Mn", "Me", "Cf"):
+            continue
+        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return w
+
+
+def pad_or_clip_line(ansi_line: bytes, width: int, full_width: bool) -> bytes:
+    """Render one pane line safely inside `width` columns."""
+    if full_width:
+        return ansi_line + b"\x1b[0m\x1b[K"
+    w = visible_width(ansi_line)
+    if w <= width:
+        pad = b" " * (width - w)
+        return ansi_line + b"\x1b[0m" + pad
+    # Rare fallback: line wider than pane (shouldn't happen for capture-pane)
+    out = bytearray()
+    col = 0
+    i = 0
+    n = len(ansi_line)
+    while i < n and col < width:
+        if ansi_line[i] == 0x1B:
+            m = ANSI_CSI_RE.match(ansi_line, i)
+            if m:
+                out.extend(m.group(0))
+                i = m.end()
+                continue
+        # Decode one UTF-8 character
+        b0 = ansi_line[i]
+        if b0 < 0x80:
+            if b0 >= 0x20:
+                out.append(b0)
+                col += 1
+            i += 1
+        else:
+            # Find UTF-8 char length
+            if (b0 & 0xE0) == 0xC0:
+                clen = 2
+            elif (b0 & 0xF0) == 0xE0:
+                clen = 3
+            elif (b0 & 0xF8) == 0xF0:
+                clen = 4
+            else:
+                i += 1
+                continue
+            chunk = ansi_line[i : i + clen]
+            i += clen
+            try:
+                ch = chunk.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            cat = unicodedata.category(ch)
+            cw = 0 if cat in ("Mn", "Me", "Cf") else (2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1)
+            if col + cw > width:
+                break
+            out.extend(chunk)
+            col += cw
+    out.extend(b"\x1b[0m")
+    if col < width:
+        out.extend(b" " * (width - col))
+    return bytes(out)
+
+
+def write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        try:
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                break
+            written += n
+        except InterruptedError:
+            continue
+        except OSError:
+            break
+
+
+def send_ipc(sock: socket.socket | None, payload: dict) -> None:
+    if sock is None:
+        return
+    try:
+        sock.settimeout(1.0)
+        sock.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+        sock.setblocking(False)
+    except OSError:
+        pass
+
+
+def render_static_background(meta: dict, term_cols: int, term_rows: int) -> bytes:
+    """Paint sibling split panes and subtle borders once on overlay entry."""
+    siblings = meta.get("siblings") or []
+    if not siblings:
+        return b""
+    buf = bytearray()
+    # Fill split border cells between panes with subtle vertical/horizontal lines.
+    # Paint siblings cleanly at their exact tmux coordinates.
+    p_left = meta["pane_left"]
+    p_top = meta["pane_top"]
+    p_w = meta["pane_width"]
+    p_h = meta["pane_height"]
+    win_w = meta.get("window_width", term_cols)
+    win_h = meta.get("window_height", term_rows)
+
+    # Vertical border right/left of active pane if another pane sits across a 1-col gap
+    if p_left + p_w < win_w:
+        col = p_left + p_w + 1
+        buf.extend(BORDER_STYLE)
+        for r in range(p_top, min(p_top + p_h, term_rows)):
+            buf.extend(f"\x1b[{r + 1};{col}H│".encode("utf-8"))
+    if p_left > 0:
+        col = p_left
+        buf.extend(BORDER_STYLE)
+        for r in range(p_top, min(p_top + p_h, term_rows)):
+            buf.extend(f"\x1b[{r + 1};{col}H│".encode("utf-8"))
+    if p_top + p_h < win_h:
+        row = p_top + p_h + 1
+        buf.extend(BORDER_STYLE)
+        buf.extend(f"\x1b[{row};{p_left + 1}H".encode("utf-8"))
+        buf.extend(("─" * p_w).encode("utf-8"))
+    if p_top > 0:
+        row = p_top
+        buf.extend(BORDER_STYLE)
+        buf.extend(f"\x1b[{row};{p_left + 1}H".encode("utf-8"))
+        buf.extend(("─" * p_w).encode("utf-8"))
+
+    for sib in siblings:
+        s_left = sib["left"]
+        s_top = sib["top"]
+        s_w = sib["width"]
+        s_h = sib["height"]
+        s_lines = sib.get("lines_b64") or []
+        for r in range(min(s_h, term_rows - s_top)):
+            raw_line = base64.b64decode(s_lines[r]) if r < len(s_lines) else b""
+            buf.extend(f"\x1b[{s_top + r + 1};{s_left + 1}H\x1b[0m".encode("ascii"))
+            buf.extend(pad_or_clip_line(raw_line, s_w, full_width=False))
+    buf.extend(b"\x1b[0m")
+    return bytes(buf)
+
+
+def render_frame(
+    lines: list[bytes],
+    meta: dict,
+    offset: int,
+    max_offset: int,
+    has_new: bool,
+    term_cols: int,
+    term_rows: int,
+    static_bg: bytes = b"",
+) -> bytes:
+    p_left = meta["pane_left"]
+    p_top = meta["pane_top"]
+    p_w = min(meta["pane_width"], max(1, term_cols - p_left))
+    p_h = min(meta["pane_height"], max(1, term_rows - p_top))
+    full_width = (p_left == 0 and p_w >= term_cols)
+
+    total = len(lines)
+    end = total - offset
+    start = end - p_h
+
+    buf = bytearray()
+    buf.extend(b"\x1b[?2026h")  # DEC synchronized output begin
+    if static_bg:
+        buf.extend(static_bg)
+
+    for r in range(p_h):
+        idx = start + r
+        line = lines[idx] if 0 <= idx < total else b""
+        buf.extend(f"\x1b[{p_top + r + 1};{p_left + 1}H\x1b[0m".encode("ascii"))
+        buf.extend(pad_or_clip_line(line, p_w, full_width=full_width))
+
+    # Top-right tmux-style position badge (Catppuccin Mocha)
+    if has_new:
+        badge_vis = f"[{offset}/{max_offset} ↓]"
+        badge_bytes = (
+            BADGE_STYLE
+            + f"[{offset}/{max_offset} ".encode("ascii")
+            + BADGE_ARROW_STYLE
+            + "↓".encode("utf-8")
+            + BADGE_FG_RESTORE
+            + b"]\x1b[0m"
+        )
+    else:
+        badge_vis = f"[{offset}/{max_offset}]"
+        badge_bytes = BADGE_STYLE + badge_vis.encode("ascii") + b"\x1b[0m"
+
+    if len(badge_vis) <= p_w:
+        col = p_left + p_w - len(badge_vis) + 1
+        buf.extend(f"\x1b[{p_top + 1};{col}H".encode("ascii"))
+        buf.extend(badge_bytes)
+
+    buf.extend(b"\x1b[?2026l")  # DEC synchronized output end
+    return bytes(buf)
+
+
+def drain_nonblocking(fd: int) -> bytes:
+    out = bytearray()
+    while True:
+        r, _, _ = select.select([fd], [], [], 0.0)
+        if not r:
+            break
+        try:
+            d = os.read(fd, 4096)
+        except OSError:
+            break
+        if not d:
+            break
+        out.extend(d)
+    return bytes(out)
+
+
+def parse_input_events(buf: bytes, stdin_fd: int) -> tuple[list[tuple[str, object]], bytes]:
+    """Parse buffered terminal input into high-level events and leftover partial bytes.
+
+    Events:
+      ("scroll", delta_lines)    positive = up, negative = down
+      ("page", direction)        +1 = page up, -1 = page down
+      ("edge", "top"|"bottom")
+      ("close", False)           bare Esc
+      ("forward", raw_bytes)     any typing/control/paste bytes to deliver to live pane
+    """
+    events: list[tuple[str, object]] = []
+    i = 0
+    n = len(buf)
+    while i < n:
+        b = buf[i]
+        if b != 0x1B:
+            # Any non-escape byte (printable text, UTF-8, Enter, Ctrl+*, Backspace, Tab):
+            # forward this and ALL remaining buffered input straight to live pane.
+            tail = buf[i:] + drain_nonblocking(stdin_fd)
+            events.append(("forward", tail))
+            return events, b""
+
+        # Starts with ESC
+        if i + 1 == n:
+            # Wait briefly to distinguish bare Esc from split escape sequence
+            r, _, _ = select.select([stdin_fd], [], [], 0.025)
+            if r:
+                try:
+                    more = os.read(stdin_fd, 4096)
+                except OSError:
+                    more = b""
+                if more:
+                    buf = buf + more
+                    n = len(buf)
+                    continue
+            events.append(("close", False))
+            i += 1
+            continue
+
+        b1 = buf[i + 1]
+        if b1 == ord("["):
+            rest = buf[i:]
+            # Bracketed paste: forward the entire paste verbatim!
+            if rest.startswith(b"\x1b[200~"):
+                paste = bytearray(rest)
+                while b"\x1b[201~" not in paste:
+                    r, _, _ = select.select([stdin_fd], [], [], 0.2)
+                    if not r:
+                        break
+                    try:
+                        chunk = os.read(stdin_fd, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    paste.extend(chunk)
+                events.append(("forward", bytes(paste)))
+                return events, b""
+
+            # SGR mouse sequence
+            if rest.startswith(b"\x1b[<"):
+                m = SGR_MOUSE_RE.match(rest)
+                if m:
+                    btn = int(m.group(1))
+                    kind = m.group(4)
+                    i += m.end()
+                    if kind == b"M" and btn == 64:
+                        events.append(("scroll", 5))
+                    elif kind == b"M" and btn == 65:
+                        events.append(("scroll", -5))
+                    # Ignore other mouse button/motion events
+                    continue
+                if len(rest) < 32:
+                    return events, rest
+                i += 2
+                continue
+
+            m = CSI_ANY_RE.match(rest)
+            if not m:
+                if len(rest) < 24:
+                    return events, rest
+                events.append(("forward", rest + drain_nonblocking(stdin_fd)))
+                return events, b""
+
+            seq = m.group(0)
+            i += m.end()
+            if seq == b"\x1b[A":
+                events.append(("scroll", 1))
+            elif seq == b"\x1b[B":
+                events.append(("scroll", -1))
+            elif seq in (b"\x1b[5~", b"\x1b[5;2~"):
+                events.append(("page", 1))
+            elif seq in (b"\x1b[6~", b"\x1b[6;2~"):
+                events.append(("page", -1))
+            elif seq in (b"\x1b[H", b"\x1b[1~"):
+                events.append(("edge", "top"))
+            elif seq in (b"\x1b[F", b"\x1b[4~"):
+                events.append(("edge", "bottom"))
+            elif seq in (b"\x1b[I", b"\x1b[O"):
+                # Focus in/out: stay in scroll view
+                continue
+            else:
+                # Any other CSI key (Left/Right, Shift+Enter, Delete, etc.): forward to live
+                tail = seq + buf[i:] + drain_nonblocking(stdin_fd)
+                events.append(("forward", tail))
+                return events, b""
+            continue
+
+        if b1 == ord("O"):
+            rest = buf[i:]
+            m = SS3_ANY_RE.match(rest)
+            if not m:
+                if len(rest) < 8:
+                    return events, rest
+                events.append(("forward", rest + drain_nonblocking(stdin_fd)))
+                return events, b""
+            seq = m.group(0)
+            i += m.end()
+            if seq == b"\x1bOA":
+                events.append(("scroll", 1))
+            elif seq == b"\x1bOB":
+                events.append(("scroll", -1))
+            elif seq == b"\x1bOH":
+                events.append(("edge", "top"))
+            elif seq == b"\x1bOF":
+                events.append(("edge", "bottom"))
+            else:
+                tail = seq + buf[i:] + drain_nonblocking(stdin_fd)
+                events.append(("forward", tail))
+                return events, b""
+            continue
+
+        # Alt+<key> or other ESC sequence: forward straight to live pane
+        tail = buf[i:] + drain_nonblocking(stdin_fd)
+        events.append(("forward", tail))
+        return events, b""
+
+    return events, b""
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Chromeless local scrollback viewer for tmux-scroll-proxy.")
+    ap.add_argument("--meta", required=True, help="Path to snapshot metadata JSON")
+    ap.add_argument("--ansi", required=True, help="Path to captured ANSI scrollback")
+    ap.add_argument("--offset", type=int, default=5, help="Initial scroll offset in lines")
+    ap.add_argument("--sock", default="", help="Unix socket path back to tmux-scroll-proxy")
+    ap.add_argument("--title", default="", help="Preserve kitty window title")
+    args = ap.parse_args(argv)
+
+    try:
+        meta = json.loads(Path(args.meta).read_text(encoding="utf-8"))
+        raw = Path(args.ansi).read_bytes()
+    except OSError:
+        return 1
+
+    lines = raw.splitlines()
+    pane_h = max(1, int(meta.get("pane_height", 24)))
+    max_offset = max(0, len(lines) - pane_h)
+    if max_offset <= 0:
+        return 0
+
+    offset = max(1, min(max_offset, args.offset))
+
+    sock: socket.socket | None = None
+    if args.sock:
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.connect(args.sock)
+            sock.setblocking(False)
+        except OSError:
+            if sock:
+                sock.close()
+            sock = None
+
+    resized = False
+    terminated = False
+
+    def on_winch(_sig, _frame) -> None:
+        nonlocal resized
+        resized = True
+
+    def on_term(_sig, _frame) -> None:
+        nonlocal terminated
+        terminated = True
+
+    signal.signal(signal.SIGWINCH, on_winch)
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGHUP, on_term)
+
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+    old_tcattr = termios.tcgetattr(stdin_fd) if sys.stdin.isatty() else None
+    at_bottom = False
+    has_new = False
+
+    try:
+        if old_tcattr is not None:
+            tty.setraw(stdin_fd)
+
+        term_cols, term_rows = shutil.get_terminal_size((meta.get("window_width", 80), pane_h + 1))
+
+        # Enter alt-screen, hide cursor, disable mouse grab (native select + wheel->arrows),
+        # enable bracketed paste, preserve window title.
+        init_seq = bytearray(b"\x1b[?1049h\x1b[?25l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004h\x1b[0m\x1b[2J")
+        if args.title:
+            init_seq.extend(f"\x1b]2;{args.title}\x07".encode("utf-8", "replace"))
+        write_all(stdout_fd, bytes(init_seq))
+
+        static_bg = render_static_background(meta, term_cols, term_rows)
+        write_all(stdout_fd, render_frame(lines, meta, offset, max_offset, has_new, term_cols, term_rows, static_bg))
+
+        pending = b""
+        page_step = max(1, pane_h - 2)
+
+        while not resized and not terminated:
+            watch = [stdin_fd]
+            if sock is not None:
+                watch.append(sock.fileno())
+            try:
+                ready, _, _ = select.select(watch, [], [], 0.25)
+            except InterruptedError:
+                continue
+
+            dirty = False
+
+            if sock is not None and sock.fileno() in ready:
+                try:
+                    msg = sock.recv(1024)
+                except OSError:
+                    msg = b""
+                if not msg:
+                    # Proxy closed (ssh exited) -> close overlay immediately
+                    break
+                if b"Q" in msg:
+                    break
+                if b"N" in msg and not has_new:
+                    has_new = True
+                    dirty = True
+
+            if stdin_fd in ready:
+                try:
+                    chunk = os.read(stdin_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                events, pending = parse_input_events(pending + chunk, stdin_fd)
+                should_exit = False
+                for kind, val in events:
+                    if kind == "scroll":
+                        new_off = offset + int(val)
+                        if new_off <= 0:
+                            at_bottom = True
+                            should_exit = True
+                            break
+                        new_off = min(max_offset, new_off)
+                        if new_off != offset:
+                            offset = new_off
+                            dirty = True
+                    elif kind == "page":
+                        new_off = offset + int(val) * page_step
+                        if new_off <= 0:
+                            at_bottom = True
+                            should_exit = True
+                            break
+                        new_off = min(max_offset, new_off)
+                        if new_off != offset:
+                            offset = new_off
+                            dirty = True
+                    elif kind == "edge":
+                        if val == "top":
+                            if offset != max_offset:
+                                offset = max_offset
+                                dirty = True
+                        else:
+                            at_bottom = True
+                            should_exit = True
+                            break
+                    elif kind == "close":
+                        should_exit = True
+                        break
+                    elif kind == "forward":
+                        raw_bytes = val if isinstance(val, bytes) else b""
+                        if raw_bytes:
+                            send_ipc(sock, {
+                                "type": "input",
+                                "data_b64": base64.b64encode(raw_bytes).decode("ascii"),
+                            })
+                        should_exit = True
+                        break
+                if should_exit:
+                    break
+
+            if dirty:
+                write_all(stdout_fd, render_frame(lines, meta, offset, max_offset, has_new, term_cols, term_rows))
+    finally:
+        send_ipc(sock, {"type": "closed", "at_bottom": at_bottom})
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        write_all(stdout_fd, b"\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l")
+        if old_tcattr is not None:
+            try:
+                termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tcattr)
+            except termios.error:
+                pass
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

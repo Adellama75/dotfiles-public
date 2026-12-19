@@ -19,12 +19,18 @@ for ow in data:
             if title == "t (backgrounded)":
                 print("close")
                 sys.exit(0)
+            if (w.get("user_vars") or {}).get("remote_scroll_view") == "1":
+                print("close-and-pass")
+                sys.exit(0)
             for fp in w.get("foreground_processes", []):
                 cmd = fp.get("cmdline") or []
                 if not cmd:
                     continue
                 base = os.path.basename(cmd[0])
-                if base == "ssh" or (base == "kitten" and len(cmd) > 1 and cmd[1] == "ssh"):
+                is_proxy = base == "tmux-scroll-proxy" or (
+                    base.startswith("python") and len(cmd) > 1 and os.path.basename(cmd[1]) == "tmux-scroll-proxy"
+                )
+                if base == "ssh" or is_proxy or (base == "kitten" and len(cmd) > 1 and cmd[1] == "ssh"):
                     print("pass")
                     sys.exit(0)
             print(f"overlay {ow_id}")
@@ -35,6 +41,11 @@ print("pass")
 case "$action" in
     close)
         kitty @ send-text "$win" q
+        ;;
+    close-and-pass)
+        kitty @ close-window "$win"
+        sleep 0.03
+        kitty @ send-key "$win" alt+t
         ;;
     pass)
         kitty @ send-key "$win" alt+t

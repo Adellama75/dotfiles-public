@@ -1,0 +1,1039 @@
+#!/usr/bin/env python3
+"""Transparent local PTY wrapper around `ssh ... tmux-sticky-attach` that turns
+mouse-wheel / trackpad scroll-up in high-latency remote tmux panes (e.g. `agy`
+on cumin over ~90 ms RTT) into instant, native-feel local scrolling.
+
+How it works:
+  - Normal I/O, signals, SIGWINCH, exit codes (including 42/0/255/3), and OSC
+    titles pass straight through between kitty and ssh at 0 ms overhead.
+  - On SGR wheel-up in an inline, non-mouse tmux pane (agy, zsh, bash, codex),
+    it fetches that exact pane's scrollback once over a kept-open SSH
+    ControlMaster (~220 ms warm; 0 ms if cached & unchanged) and launches
+    `tmux-scroll-view` in a chromeless kitty overlay.
+  - Mouse-owning / alt-screen apps (Claude `✳`, vim, less, freehand, agy-find
+    popup, manual tmux copy-mode) receive wheel events untouched.
+  - Scrolling back to the bottom, pressing Esc, or starting to type drops right
+    back to the live pane (forwarding typed keys directly to ssh).
+
+Usage (from cumin-shell):
+  tmux-scroll-proxy --host cumin --client-id <id> -- ssh -t cumin ...
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+import pty
+import re
+import select
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import tty
+from pathlib import Path
+
+CLAUDE_TITLE_RE = re.compile(r"(^|\s\s)[✳◐◑◒◓]\s")
+SGR_MOUSE_RE = re.compile(rb"\x1b\[<(\d+);(\d+);(\d+)([Mm])")
+SGR_PARTIAL_TAIL_RE = re.compile(rb"\x1b\[<[0-9;]*$")
+IDLE_REASSERT_RE = re.compile(
+    rb"^(?:\x1b\[\?2004h|\x1b\[>4;2m|\x1b\]2;[^\x07\x1b]*(?:\x07|\x1b\\))*$"
+)
+POPUP_SCREEN_RE = re.compile(r"╭─+ agy-find ─+╮|find: .*esc close")
+
+# Single-round-trip remote script.
+# Args: $1=client_id $2=local_port $3=mouse_x $4=mouse_y (0-based)
+REMOTE_CAPTURE_SCRIPT = r'''
+set -u
+set -o pipefail
+
+client_id=$1
+local_port=$2
+mx=$3
+my=$4
+
+case "$client_id" in */*|*..*) client_id= ;; esac
+
+command -v tmux >/dev/null 2>&1 || { printf 'PASSTHROUGH\tno_tmux\n'; exit 0; }
+tmux list-sessions >/dev/null 2>&1 || { printf 'PASSTHROUGH\tno_server\n'; exit 0; }
+
+TAB=$'\t'
+sess_id=
+sess_name=
+
+clients=$(tmux list-clients -F "#{client_activity}${TAB}#{client_pid}${TAB}#{session_id}${TAB}#{session_name}" \
+    2>/dev/null | sort -t"$TAB" -k1,1rn || true)
+
+if [ -n "$client_id" ] && [ -n "$clients" ]; then
+    while IFS="$TAB" read -r _act cpid sid sname; do
+        [ -n "$cpid" ] || continue
+        sticky=$(cat "$HOME/.cache/tmux-sticky/pid/$cpid" 2>/dev/null || true)
+        if [ "$sticky" = "$client_id" ]; then
+            sess_id=$sid; sess_name=$sname; break
+        fi
+    done <<< "$clients"
+fi
+
+if [ -z "$sess_id" ] && [ -n "$local_port" ] && [ -n "$clients" ]; then
+    while IFS="$TAB" read -r _act cpid sid sname; do
+        [ -n "$cpid" ] || continue
+        if [ -r "/proc/$cpid/environ" ] && \
+           tr '\0' '\n' < "/proc/$cpid/environ" 2>/dev/null | grep -qE "^SSH_CONNECTION=[^ ]+ ${local_port} "; then
+            sess_id=$sid; sess_name=$sname; break
+        fi
+    done <<< "$clients"
+fi
+
+if [ -z "$sess_id" ] && [ -n "$client_id" ]; then
+    sid=$(cat "$HOME/.cache/tmux-sticky/$client_id" 2>/dev/null || true)
+    if [ -n "$sid" ] && tmux has-session -t "$sid" 2>/dev/null; then
+        sess_id=$sid
+        sess_name=$(tmux display-message -p -t "$sid" '#{session_name}' 2>/dev/null || true)
+    fi
+fi
+
+[ -n "$sess_id" ] || { printf 'PASSTHROUGH\tno_client\n'; exit 0; }
+
+panes=$(tmux list-panes -t "$sess_id" -F \
+    "#{pane_id}${TAB}#{pane_left}${TAB}#{pane_top}${TAB}#{pane_width}${TAB}#{pane_height}${TAB}#{window_width}${TAB}#{window_height}${TAB}#{history_size}${TAB}#{mouse_any_flag}${TAB}#{alternate_on}${TAB}#{pane_in_mode}${TAB}#{pane_active}" \
+    2>/dev/null || true)
+[ -n "$panes" ] || { printf 'PASSTHROUGH\tno_panes\n'; exit 0; }
+
+target_line=
+active_line=
+while IFS="$TAB" read -r pid pl pt pw ph ww wh hist mflag alt mode active; do
+    [ -n "$pid" ] || continue
+    line="${pid}${TAB}${pl}${TAB}${pt}${TAB}${pw}${TAB}${ph}${TAB}${ww}${TAB}${wh}${TAB}${hist}${TAB}${mflag}${TAB}${alt}${TAB}${mode}${TAB}${active}"
+    [ "$active" = 1 ] && active_line=$line
+    if [ "$mx" -ge "$pl" ] && [ "$mx" -lt $((pl + pw)) ] && \
+       [ "$my" -ge "$pt" ] && [ "$my" -lt $((pt + ph)) ]; then
+        target_line=$line
+    fi
+done <<< "$panes"
+[ -n "$target_line" ] || target_line=$active_line
+[ -n "$target_line" ] || { printf 'PASSTHROUGH\tno_target\n'; exit 0; }
+
+IFS="$TAB" read -r t_pid t_pl t_pt t_pw t_ph t_ww t_wh t_hist t_mouse t_alt t_mode _act <<< "$target_line"
+
+[ "$t_mouse" = 1 ] && { printf 'PASSTHROUGH\tmouse\n'; exit 0; }
+[ "$t_alt" = 1 ]   && { printf 'PASSTHROUGH\talt\n'; exit 0; }
+[ "$t_mode" = 1 ]  && { printf 'PASSTHROUGH\tmode\n'; exit 0; }
+[ "${t_hist:-0}" -le 0 ] && { printf 'PASSTHROUGH\tempty\n'; exit 0; }
+
+enc=raw
+command -v gzip >/dev/null 2>&1 && enc=gzip
+
+sib_count=0
+while IFS="$TAB" read -r pid _rest; do
+    [ -n "$pid" ] && [ "$pid" != "$t_pid" ] && sib_count=$((sib_count + 1))
+done <<< "$panes"
+
+printf 'OK\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$sess_name" "$t_pid" "$t_pl" "$t_pt" "$t_pw" "$t_ph" "$t_ww" "$t_wh" "$t_hist" "$enc" "$sib_count"
+
+if [ "$sib_count" -gt 0 ]; then
+    while IFS="$TAB" read -r pid pl pt pw ph _rest; do
+        [ -n "$pid" ] && [ "$pid" != "$t_pid" ] || continue
+        if [ "$enc" = gzip ]; then
+            b64=$(tmux capture-pane -e -p -t "$pid" | gzip -1 | base64 -w0)
+        else
+            b64=$(tmux capture-pane -e -p -t "$pid" | base64 -w0)
+        fi
+        printf 'SIB\t%s\t%s\t%s\t%s\t%s\n' "$pl" "$pt" "$pw" "$ph" "$b64"
+    done <<< "$panes"
+fi
+
+printf 'DATA\n'
+if [ "$enc" = gzip ]; then
+    tmux capture-pane -e -p -S - -E - -t "$t_pid" | gzip -1
+else
+    tmux capture-pane -e -p -S - -E - -t "$t_pid"
+fi
+'''
+
+
+def control_socket_path(
+    host: str, ssh_port: str | None = None, ssh_user: str | None = None
+) -> Path:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.isdir(runtime) and os.access(runtime, os.W_OK):
+        sock_dir = Path(runtime) / "kitty-scrollback-ssh"
+    else:
+        sock_dir = Path(f"/tmp/kitty-scrollback-ssh-{os.getuid()}")
+    sock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(sock_dir, 0o700)
+    except OSError:
+        pass
+    key = f"{host}\0{ssh_port or ''}\0{ssh_user or ''}".encode("utf-8")
+    digest = hashlib.sha256(key).hexdigest()[:24]
+    return sock_dir / f"cm-{digest}"
+
+
+def ssh_base_cmd(
+    host: str,
+    ctl_path: Path,
+    ssh_port: str | None = None,
+    ssh_user: str | None = None,
+) -> list[str]:
+    cmd = [
+        "ssh",
+        "-o", f"ControlPath={ctl_path}",
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPersist=8h",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=2",
+        "-o", "ConnectTimeout=5",
+        "-o", "BatchMode=yes",
+        "-o", "ClearAllForwardings=yes",
+        "-o", "Compression=no",
+        "-T",
+    ]
+    if ssh_port:
+        cmd += ["-p", ssh_port]
+    if ssh_user:
+        cmd += ["-l", ssh_user]
+    cmd.append(host)
+    return cmd
+
+
+def reset_master(host: str, ctl_path: Path, ssh_port: str | None, ssh_user: str | None) -> None:
+    cmd = ["ssh", "-o", f"ControlPath={ctl_path}", "-O", "exit"]
+    if ssh_port:
+        cmd += ["-p", ssh_port]
+    if ssh_user:
+        cmd += ["-l", ssh_user]
+    try:
+        subprocess.run(cmd + [host], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        ctl_path.unlink()
+    except OSError:
+        pass
+
+
+def kitty_bin() -> str:
+    return shutil.which("kitty") or os.path.expanduser("~/.local/kitty.app/bin/kitty")
+
+
+def find_local_port_for_pid(pid: int) -> str:
+    if not shutil.which("ss"):
+        return ""
+    try:
+        out = subprocess.check_output(["ss", "-Htnp"], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    needle = f"pid={pid},"
+    for line in out.splitlines():
+        if needle in line and line.startswith("ESTAB"):
+            parts = line.split()
+            if len(parts) >= 4 and ":" in parts[3]:
+                return parts[3].rsplit(":", 1)[1]
+    return ""
+
+
+def write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        try:
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                break
+            written += n
+        except InterruptedError:
+            continue
+        except OSError:
+            break
+
+
+def copy_winsize(src_fd: int, dst_fd: int) -> None:
+    try:
+        ws = fcntl.ioctl(src_fd, termios.TIOCGWINSZ, b"\x00" * 8)
+        fcntl.ioctl(dst_fd, termios.TIOCSWINSZ, ws)
+    except OSError:
+        pass
+
+
+def split_stdin_sgr(buf: bytes) -> tuple[list[tuple[str, object]], bytes]:
+    """Split stdin bytes into ordered ('raw', bytes) and ('sgr', (btn, col, row, kind, raw)) tokens.
+    Never holds back bare ESC; only holds a partial tail if it literally ends mid-`ESC[<...`.
+    """
+    tokens: list[tuple[str, object]] = []
+    pos = 0
+    n = len(buf)
+    for m in SGR_MOUSE_RE.finditer(buf):
+        if m.start() > pos:
+            tokens.append(("raw", buf[pos : m.start()]))
+        tokens.append((
+            "sgr",
+            (int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4), m.group(0)),
+        ))
+        pos = m.end()
+
+    tail = buf[pos:]
+    leftover = b""
+    if tail:
+        pm = SGR_PARTIAL_TAIL_RE.search(tail)
+        if pm:
+            if pm.start() > 0:
+                tokens.append(("raw", tail[: pm.start()]))
+            leftover = tail[pm.start() :]
+        else:
+            tokens.append(("raw", tail))
+    return tokens, leftover
+
+
+class OscTitleScanner:
+    """Incremental OSC 2 title sniffer across arbitrary read chunk boundaries."""
+
+    def __init__(self) -> None:
+        self._state = 0  # 0=idle, 1=saw ESC, 2=saw ESC], 3=saw ESC]2, 4=collecting, 5=collecting+ESC
+        self._buf = bytearray()
+
+    def feed(self, data: bytes) -> str | None:
+        latest: str | None = None
+        for b in data:
+            st = self._state
+            if st == 0:
+                if b == 0x1B:
+                    self._state = 1
+            elif st == 1:
+                if b == ord("]"):
+                    self._state = 2
+                elif b == 0x1B:
+                    self._state = 1
+                else:
+                    self._state = 0
+            elif st == 2:
+                if b == ord("2"):
+                    self._state = 3
+                elif b == 0x1B:
+                    self._state = 1
+                else:
+                    self._state = 0
+            elif st == 3:
+                if b == ord(";"):
+                    self._buf.clear()
+                    self._state = 4
+                elif b == 0x1B:
+                    self._state = 1
+                else:
+                    self._state = 0
+            elif st == 4:
+                if b == 0x07:
+                    latest = self._buf.decode("utf-8", "replace")
+                    self._buf.clear()
+                    self._state = 0
+                elif b == 0x1B:
+                    self._state = 5
+                else:
+                    if len(self._buf) < 512:
+                        self._buf.append(b)
+                    else:
+                        self._buf.clear()
+                        self._state = 0
+            elif st == 5:
+                if b == ord("\\"):
+                    latest = self._buf.decode("utf-8", "replace")
+                    self._buf.clear()
+                    self._state = 0
+                elif b == 0x1B:
+                    self._state = 5
+                else:
+                    self._buf.clear()
+                    self._state = 0
+        return latest
+
+
+def fetch_pane_snapshot(
+    host: str,
+    ctl_path: Path,
+    ssh_port: str | None,
+    ssh_user: str | None,
+    client_id: str,
+    local_port: str,
+    mx: int,
+    my: int,
+    timeout: float = 5.0,
+) -> tuple[str, dict | None, bytes]:
+    """Fetch target pane scrollback + geometry + siblings in 1 SSH round trip.
+
+    Returns:
+      ("ok", meta_dict, ansi_bytes)
+      ("passthrough", {"reason": ...}, b"")
+      ("error", {"reason": ...}, b"")
+    """
+    remote_args = " ".join(shlex.quote(str(a)) for a in (client_id, local_port, mx, my))
+    remote_cmd = f"bash -c {shlex.quote(REMOTE_CAPTURE_SCRIPT)} _ {remote_args}"
+
+    def run_once(to: float) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            ssh_base_cmd(host, ctl_path, ssh_port, ssh_user) + [remote_cmd],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=to,
+        )
+
+    had_sock = ctl_path.exists()
+    try:
+        proc = run_once(min(timeout, 4.0) if had_sock else timeout)
+        if proc.returncode != 0 and had_sock:
+            reset_master(host, ctl_path, ssh_port, ssh_user)
+            proc = run_once(timeout)
+    except subprocess.TimeoutExpired:
+        if had_sock:
+            reset_master(host, ctl_path, ssh_port, ssh_user)
+            try:
+                proc = run_once(timeout)
+            except (OSError, subprocess.SubprocessError) as exc:
+                return ("error", {"reason": str(exc)}, b"")
+        else:
+            return ("error", {"reason": "timeout"}, b"")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return ("error", {"reason": str(exc)}, b"")
+
+    if proc.returncode != 0:
+        return ("error", {"reason": f"ssh rc={proc.returncode}"}, b"")
+
+    out = proc.stdout
+    nl = out.find(b"\n")
+    if nl < 0:
+        return ("error", {"reason": "empty output"}, b"")
+
+    first_line = out[:nl].decode("utf-8", "replace")
+    rest = out[nl + 1 :]
+    parts = first_line.split("\t")
+    if not parts:
+        return ("error", {"reason": "bad header"}, b"")
+    if parts[0] == "PASSTHROUGH":
+        return ("passthrough", {"reason": parts[1] if len(parts) > 1 else ""}, b"")
+    if parts[0] != "OK" or len(parts) < 12:
+        return ("error", {"reason": f"unexpected header: {first_line[:80]}"}, b"")
+
+    enc = parts[10]
+    sib_count = int(parts[11] or 0)
+    siblings: list[dict] = []
+
+    cursor = 0
+    for _ in range(sib_count):
+        nxt = rest.find(b"\n", cursor)
+        if nxt < 0:
+            break
+        sline = rest[cursor:nxt].decode("utf-8", "replace")
+        cursor = nxt + 1
+        sp = sline.split("\t")
+        if len(sp) >= 6 and sp[0] == "SIB":
+            raw_sib = base64.b64decode(sp[5])
+            if enc == "gzip":
+                try:
+                    raw_sib = gzip.decompress(raw_sib)
+                except OSError:
+                    raw_sib = b""
+            siblings.append({
+                "left": int(sp[1]),
+                "top": int(sp[2]),
+                "width": int(sp[3]),
+                "height": int(sp[4]),
+                "lines_b64": [base64.b64encode(ln).decode("ascii") for ln in raw_sib.splitlines()],
+            })
+
+    # Expect "DATA\n" marker
+    nxt = rest.find(b"\n", cursor)
+    if nxt < 0 or rest[cursor:nxt] != b"DATA":
+        return ("error", {"reason": "missing DATA marker"}, b"")
+    payload = rest[nxt + 1 :]
+
+    if enc == "gzip":
+        try:
+            body = gzip.decompress(payload)
+        except OSError as exc:
+            return ("error", {"reason": f"gzip: {exc}"}, b"")
+    else:
+        body = payload
+
+    meta = {
+        "session": parts[1],
+        "pane": parts[2],
+        "pane_left": int(parts[3]),
+        "pane_top": int(parts[4]),
+        "pane_width": int(parts[5]),
+        "pane_height": int(parts[6]),
+        "window_width": int(parts[7]),
+        "window_height": int(parts[8]),
+        "history_size": int(parts[9]),
+        "siblings": siblings,
+    }
+    return ("ok", meta, body)
+
+
+class ScrollProxy:
+    def __init__(
+        self,
+        host: str,
+        client_id: str,
+        ssh_port: str | None,
+        ssh_user: str | None,
+        child_cmd: list[str],
+    ) -> None:
+        self.host = host
+        self.client_id = client_id
+        self.ssh_port = ssh_port
+        self.ssh_user = ssh_user
+        self.child_cmd = child_cmd
+        self.ctl_path = control_socket_path(host, ssh_port, ssh_user)
+
+        self.kitty_win_id = os.environ.get("KITTY_WINDOW_ID", "")
+        self.kitty_listen = os.environ.get("KITTY_LISTEN_ON", "")
+        self.kitty = kitty_bin()
+        self.view_bin = os.path.expanduser("~/.local/bin/tmux-scroll-view")
+        self.can_overlay = bool(self.kitty_win_id and self.kitty_listen and os.path.isfile(self.view_bin))
+
+        self.child_pid = -1
+        self.master_fd = -1
+        self.wake_r, self.wake_w = os.pipe()
+        os.set_blocking(self.wake_r, False)
+        os.set_blocking(self.wake_w, False)
+
+        runtime = os.environ.get("XDG_RUNTIME_DIR")
+        base_tmp = runtime if (runtime and os.path.isdir(runtime) and os.access(runtime, os.W_OK)) else "/tmp"
+        self.tmpdir = Path(tempfile.mkdtemp(prefix=f"tmux-scroll-proxy-{os.getpid()}-", dir=base_tmp))
+        os.chmod(self.tmpdir, 0o700)
+        self.sock_path = self.tmpdir / "ipc.sock"
+        self.meta_path = self.tmpdir / "meta.json"
+        self.ansi_path = self.tmpdir / "pane.ansi"
+
+        self.srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv_sock.bind(str(self.sock_path))
+        os.chmod(self.sock_path, 0o600)
+        self.srv_sock.listen(4)
+        self.srv_sock.setblocking(False)
+
+        self.overlay_conn: socket.socket | None = None
+        self.overlay_buf = b""
+        self.overlay_open = False
+        self.overlay_opened_at = 0.0
+        self.notified_new = False
+
+        self.osc = OscTitleScanner()
+        self.current_title = ""
+        self.maybe_popup = False
+
+        self.cache_dirty = True
+        self.cached_meta: dict | None = None
+        self.passthrough_until = 0.0
+        self.absorb_down_until = 0.0
+
+        self.fetch_in_flight = False
+        self.fetch_gen = 0
+        self.pending_ticks = 0
+        self.pending_raw: list[bytes] = []
+        self.fetch_result: tuple[int, str, dict | None, bytes] | None = None
+        self.fetch_lock = threading.Lock()
+
+        self.winch_flag = False
+        self.term_sig: int | None = None
+        self.local_port_cache = ""
+
+    def _wake(self) -> None:
+        try:
+            os.write(self.wake_w, b"!")
+        except OSError:
+            pass
+
+    def _prewarm_worker(self) -> None:
+        time.sleep(1.2)
+        if self.ctl_path.exists():
+            return
+        try:
+            subprocess.run(
+                ssh_base_cmd(self.host, self.ctl_path, self.ssh_port, self.ssh_user) + ["true"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def _is_popup_visible(self) -> bool:
+        if not self.maybe_popup or not self.kitty_win_id or not self.kitty_listen:
+            return False
+        try:
+            txt = subprocess.check_output(
+                [self.kitty, "@", "--to", self.kitty_listen, "get-text",
+                 f"--match=id:{self.kitty_win_id}", "--extent=screen"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=0.5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if POPUP_SCREEN_RE.search(txt):
+            return True
+        self.maybe_popup = False
+        return False
+
+    def _cached_rect_contains(self, mx: int, my: int) -> bool:
+        m = self.cached_meta
+        if not m:
+            return False
+        return (
+            m["pane_left"] <= mx < m["pane_left"] + m["pane_width"]
+            and m["pane_top"] <= my < m["pane_top"] + m["pane_height"]
+        )
+
+    def _cancel_fetch(self) -> None:
+        self.fetch_in_flight = False
+        self.fetch_gen += 1
+        self.pending_ticks = 0
+        self.pending_raw.clear()
+        with self.fetch_lock:
+            self.fetch_result = None
+
+    def _start_fetch(self, mx: int, my: int, raw_seq: bytes) -> None:
+        self.fetch_in_flight = True
+        self.fetch_gen += 1
+        gen = self.fetch_gen
+        self.pending_ticks = 1
+        self.pending_raw = [raw_seq]
+        if not self.local_port_cache and self.child_pid > 0:
+            self.local_port_cache = find_local_port_for_pid(self.child_pid)
+        lport = self.local_port_cache
+
+        def worker() -> None:
+            status, meta, body = fetch_pane_snapshot(
+                self.host, self.ctl_path, self.ssh_port, self.ssh_user,
+                self.client_id, lport, mx, my,
+            )
+            with self.fetch_lock:
+                self.fetch_result = (gen, status, meta, body)
+            self._wake()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _launch_overlay(self, offset: int) -> None:
+        if not self.can_overlay:
+            return
+        cmd = [
+            self.kitty, "@", "--to", self.kitty_listen,
+            "launch",
+            f"--match=window_id:{self.kitty_win_id}",
+            "--type=overlay",
+            "--var", "remote_scroll_view=1",
+            self.view_bin,
+            "--meta", str(self.meta_path),
+            "--ansi", str(self.ansi_path),
+            "--offset", str(max(1, offset)),
+            "--sock", str(self.sock_path),
+        ]
+        if self.current_title:
+            cmd += ["--title", self.current_title]
+        try:
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.overlay_open = True
+            self.overlay_opened_at = time.monotonic()
+            self.notified_new = False
+        except OSError:
+            self.overlay_open = False
+
+    def _handle_fetch_done(self) -> None:
+        with self.fetch_lock:
+            res = self.fetch_result
+            self.fetch_result = None
+        if res is None:
+            return
+        gen, status, meta, body = res
+        if gen != self.fetch_gen or not self.fetch_in_flight:
+            return
+
+        ticks = self.pending_ticks
+        raws = list(self.pending_raw)
+        self.fetch_in_flight = False
+        self.pending_ticks = 0
+        self.pending_raw.clear()
+
+        if status != "ok" or meta is None:
+            # Forward buffered wheel events straight to ssh
+            for seq in raws:
+                write_all(self.master_fd, seq)
+            reason = (meta or {}).get("reason", "")
+            if status == "passthrough" and reason in ("mouse", "alt", "mode"):
+                self.passthrough_until = time.monotonic() + 3.0
+            return
+
+        if ticks <= 0:
+            return
+
+        # Atomic snapshot write
+        tmp_meta = self.tmpdir / "meta.json.tmp"
+        tmp_ansi = self.tmpdir / "pane.ansi.tmp"
+        tmp_meta.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
+        tmp_ansi.write_bytes(body)
+        os.replace(tmp_meta, self.meta_path)
+        os.replace(tmp_ansi, self.ansi_path)
+        self.cached_meta = meta
+        self.cache_dirty = False
+
+        max_off = max(0, len(body.splitlines()) - int(meta.get("pane_height", 24)))
+        if max_off <= 0:
+            return
+        self._launch_overlay(min(max_off, ticks * 5))
+
+    def _close_overlay_conn(self, at_bottom: bool = False) -> None:
+        if self.overlay_conn is not None:
+            try:
+                self.overlay_conn.close()
+            except OSError:
+                pass
+            self.overlay_conn = None
+        self.overlay_buf = b""
+        self.overlay_open = False
+        self.notified_new = False
+        if at_bottom:
+            self.absorb_down_until = time.monotonic() + 0.22
+
+    def _handle_overlay_ipc(self) -> None:
+        if self.overlay_conn is None:
+            return
+        try:
+            chunk = self.overlay_conn.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            chunk = b""
+        if not chunk:
+            self._close_overlay_conn(at_bottom=False)
+            return
+        self.overlay_buf += chunk
+        while b"\n" in self.overlay_buf:
+            line, self.overlay_buf = self.overlay_buf.split(b"\n", 1)
+            if not line:
+                continue
+            try:
+                msg = json.loads(line.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            mtype = msg.get("type")
+            if mtype == "input":
+                try:
+                    raw = base64.b64decode(msg.get("data_b64", ""))
+                except ValueError:
+                    raw = b""
+                if raw:
+                    self.cache_dirty = True
+                    write_all(self.master_fd, raw)
+            elif mtype == "closed":
+                self._close_overlay_conn(at_bottom=bool(msg.get("at_bottom")))
+                return
+
+    def _handle_wheel_up(self, col: int, row: int, raw_seq: bytes) -> None:
+        if not self.can_overlay:
+            write_all(self.master_fd, raw_seq)
+            return
+
+        # Fast-path passthrough for Claude or cached mouse/alt apps
+        if CLAUDE_TITLE_RE.search(self.current_title):
+            write_all(self.master_fd, raw_seq)
+            return
+        now = time.monotonic()
+        if now < self.passthrough_until:
+            write_all(self.master_fd, raw_seq)
+            return
+
+        if self.overlay_open:
+            # Overlay should own focus; recover if it never connected within 2s
+            if self.overlay_conn is None and (now - self.overlay_opened_at) > 2.0:
+                self.overlay_open = False
+            else:
+                return
+
+        if self.fetch_in_flight:
+            self.pending_ticks += 1
+            self.pending_raw.append(raw_seq)
+            return
+
+        if self._is_popup_visible():
+            write_all(self.master_fd, raw_seq)
+            return
+
+        mx = max(0, col - 1)
+        my = max(0, row - 1)
+
+        # Instant cached re-entry if screen hasn't changed since last scroll!
+        if not self.cache_dirty and self.meta_path.is_file() and self.ansi_path.is_file() and self._cached_rect_contains(mx, my):
+            self._launch_overlay(5)
+            return
+
+        self._start_fetch(mx, my, raw_seq)
+
+    def _handle_wheel_down(self, raw_seq: bytes) -> None:
+        if self.fetch_in_flight:
+            self.pending_ticks = max(0, self.pending_ticks - 1)
+            self.pending_raw.append(raw_seq)
+            return
+        if time.monotonic() < self.absorb_down_until:
+            return
+        write_all(self.master_fd, raw_seq)
+
+    def run(self) -> int:
+        stdin_fd = sys.stdin.fileno()
+        stdout_fd = sys.stdout.fileno()
+        is_tty = sys.stdin.isatty()
+        old_tcattr = termios.tcgetattr(stdin_fd) if is_tty else None
+
+        master_fd, slave_fd = pty.openpty()
+        self.master_fd = master_fd
+        if is_tty:
+            copy_winsize(stdin_fd, slave_fd)
+
+        pid = os.fork()
+        if pid == 0:
+            os.close(master_fd)
+            os.close(self.wake_r)
+            os.close(self.wake_w)
+            self.srv_sock.close()
+            os.setsid()
+            try:
+                fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+            except OSError:
+                pass
+            os.dup2(slave_fd, 0)
+            os.dup2(slave_fd, 1)
+            os.dup2(slave_fd, 2)
+            if slave_fd > 2:
+                os.close(slave_fd)
+            try:
+                os.execvp(self.child_cmd[0], self.child_cmd)
+            except OSError as exc:
+                sys.stderr.write(f"tmux-scroll-proxy: exec failed: {exc}\n")
+                os._exit(127)
+
+        os.close(slave_fd)
+        self.child_pid = pid
+
+        def on_winch(_sig, _frame) -> None:
+            self.winch_flag = True
+            self._wake()
+
+        def on_term(sig, _frame) -> None:
+            self.term_sig = sig
+            self._wake()
+
+        signal.signal(signal.SIGWINCH, on_winch)
+        signal.signal(signal.SIGHUP, on_term)
+        signal.signal(signal.SIGTERM, on_term)
+
+        if self.can_overlay:
+            threading.Thread(target=self._prewarm_worker, daemon=True).start()
+
+        stdin_buf = b""
+        exit_code = 0
+
+        try:
+            if old_tcattr is not None:
+                tty.setraw(stdin_fd)
+
+            while True:
+                if self.winch_flag:
+                    self.winch_flag = False
+                    if is_tty:
+                        copy_winsize(stdin_fd, master_fd)
+                    self.cache_dirty = True
+
+                if self.term_sig is not None:
+                    sig = self.term_sig
+                    self.term_sig = None
+                    try:
+                        os.killpg(self.child_pid, sig)
+                    except OSError:
+                        try:
+                            os.kill(self.child_pid, sig)
+                        except OSError:
+                            pass
+
+                watch = [stdin_fd, master_fd, self.wake_r, self.srv_sock.fileno()]
+                if self.overlay_conn is not None:
+                    watch.append(self.overlay_conn.fileno())
+
+                try:
+                    ready, _, _ = select.select(watch, [], [], 0.25)
+                except InterruptedError:
+                    continue
+
+                if self.wake_r in ready:
+                    try:
+                        os.read(self.wake_r, 4096)
+                    except OSError:
+                        pass
+                    self._handle_fetch_done()
+
+                if self.srv_sock.fileno() in ready:
+                    try:
+                        conn, _ = self.srv_sock.accept()
+                        conn.setblocking(False)
+                        if self.overlay_conn is not None:
+                            try:
+                                self.overlay_conn.close()
+                            except OSError:
+                                pass
+                        self.overlay_conn = conn
+                        self.overlay_buf = b""
+                        self.overlay_open = True
+                    except OSError:
+                        pass
+
+                if self.overlay_conn is not None and self.overlay_conn.fileno() in ready:
+                    self._handle_overlay_ipc()
+
+                if master_fd in ready:
+                    try:
+                        chunk = os.read(master_fd, 65536)
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        break
+                    write_all(stdout_fd, chunk)
+                    new_title = self.osc.feed(chunk)
+                    if new_title is not None and new_title != self.current_title:
+                        self.current_title = new_title
+                        self.passthrough_until = 0.0
+                        self.cache_dirty = True
+                    if b"agy-find" in chunk or b"esc close" in chunk:
+                        self.maybe_popup = True
+                    if not IDLE_REASSERT_RE.match(chunk):
+                        self.cache_dirty = True
+                        if self.overlay_conn is not None and not self.notified_new:
+                            try:
+                                self.overlay_conn.sendall(b"N\n")
+                                self.notified_new = True
+                            except OSError:
+                                pass
+
+                if stdin_fd in ready:
+                    try:
+                        data = os.read(stdin_fd, 4096)
+                    except OSError:
+                        data = b""
+                    if not data:
+                        break
+                    tokens, stdin_buf = split_stdin_sgr(stdin_buf + data)
+                    for kind, payload in tokens:
+                        if kind == "raw":
+                            raw_bytes = payload  # type: ignore[assignment]
+                            if self.fetch_in_flight:
+                                self._cancel_fetch()
+                            self.cache_dirty = True
+                            write_all(master_fd, raw_bytes)
+                        else:
+                            btn, col, row, ev_kind, raw_seq = payload  # type: ignore[misc]
+                            if ev_kind == b"M" and btn == 64:
+                                self._handle_wheel_up(col, row, raw_seq)
+                            elif ev_kind == b"M" and btn == 65:
+                                self._handle_wheel_down(raw_seq)
+                            else:
+                                if self.fetch_in_flight:
+                                    self._cancel_fetch()
+                                self.cache_dirty = True
+                                write_all(master_fd, raw_seq)
+
+                # Check if child exited cleanly even if master_fd lingers briefly
+                try:
+                    wpid, wst = os.waitpid(self.child_pid, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if wpid == self.child_pid:
+                    # Drain any remaining stdout from child
+                    while True:
+                        r, _, _ = select.select([master_fd], [], [], 0.05)
+                        if not r:
+                            break
+                        try:
+                            rem = os.read(master_fd, 65536)
+                        except OSError:
+                            break
+                        if not rem:
+                            break
+                        write_all(stdout_fd, rem)
+                    exit_code = os.waitstatus_to_exitcode(wst)
+                    self.child_pid = -1
+                    break
+
+            if self.child_pid > 0:
+                try:
+                    _, wst = os.waitpid(self.child_pid, 0)
+                    exit_code = os.waitstatus_to_exitcode(wst)
+                except ChildProcessError:
+                    pass
+        finally:
+            if self.overlay_conn is not None:
+                try:
+                    self.overlay_conn.sendall(b"Q\n")
+                except OSError:
+                    pass
+                self._close_overlay_conn()
+            if old_tcattr is not None:
+                try:
+                    termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tcattr)
+                except termios.error:
+                    pass
+            for fd in (master_fd, self.wake_r, self.wake_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                self.srv_sock.close()
+            except OSError:
+                pass
+            shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+        return exit_code
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if "--" in argv:
+        sep = argv.index("--")
+        proxy_args = argv[:sep]
+        child_cmd = argv[sep + 1 :]
+    else:
+        proxy_args = argv
+        child_cmd = []
+
+    ap = argparse.ArgumentParser(
+        description="Transparent local scrollback PTY wrapper for ssh+tmux sessions."
+    )
+    ap.add_argument("--host", default="cumin", help="SSH host (default: cumin)")
+    ap.add_argument("--client-id", default="", help="tmux-sticky-attach client id")
+    ap.add_argument("--ssh-port", default=None, help="SSH port (-p)")
+    ap.add_argument("--ssh-user", default=None, help="SSH user (-l)")
+    args = ap.parse_args(proxy_args)
+
+    if not child_cmd:
+        ap.error("missing command after `--`")
+
+    proxy = ScrollProxy(args.host, args.client_id, args.ssh_port, args.ssh_user, child_cmd)
+    return proxy.run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

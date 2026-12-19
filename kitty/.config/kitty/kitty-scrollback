@@ -32,6 +32,15 @@ def parse_ssh_cmdline(argv: list[str]) -> dict[str, str] | None:
     if not argv:
         return None
     base = os.path.basename(argv[0])
+    # Unwrap `tmux-scroll-proxy ... -- ssh ...` (invoked directly or via python3)
+    is_proxy = base == "tmux-scroll-proxy" or (
+        base.startswith("python") and len(argv) > 1 and os.path.basename(argv[1]) == "tmux-scroll-proxy"
+    )
+    if is_proxy and "--" in argv:
+        argv = argv[argv.index("--") + 1 :]
+        if not argv:
+            return None
+        base = os.path.basename(argv[0])
     if base == "ssh":
         i = 1
     elif base == "kitten" and len(argv) >= 2 and argv[1] == "ssh":
@@ -158,8 +167,11 @@ def pick_window(tree: list[dict]) -> dict | None:
 
 def plan_action(w: dict) -> dict:
     win_id = w["id"]
-    if (w.get("user_vars") or {}).get("remote_scrollback") == "1":
+    uv = w.get("user_vars") or {}
+    if uv.get("remote_scrollback") == "1":
         return {"action": "close", "win_id": win_id}
+    if uv.get("remote_scroll_view") == "1":
+        return {"action": "upgrade_from_view", "win_id": win_id}
 
     ssh_info = None
     ssh_pid = None
@@ -225,6 +237,13 @@ def main(argv: list[str] | None = None) -> int:
     if plan["action"] == "close":
         subprocess.run([kitty, "@", "close-window", f"--match=id:{win_id}"], check=False)
         return 0
+
+    if plan["action"] == "upgrade_from_view":
+        # Close seamless scroll view and open full less pager on the underlying window.
+        subprocess.run([kitty, "@", "close-window", f"--match=id:{win_id}"], check=False)
+        import time
+        time.sleep(0.04)
+        return main([])
 
     if plan["action"] == "local":
         subprocess.run(

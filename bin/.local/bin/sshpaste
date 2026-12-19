@@ -67,11 +67,20 @@ import json, os, sys
 # ssh options that take a value (so the next word is not the host)
 WITH_ARG = set("BbcDEeFIiJLlmOopQRSWw")
 def host_of(argv):
+    if not argv: return None
+    base = os.path.basename(argv[0])
+    if base == "tmux-scroll-proxy" or (
+        base.startswith("python") and len(argv) > 1 and os.path.basename(argv[1]) == "tmux-scroll-proxy"
+    ):
+        if "--" not in argv: return None
+        argv = argv[argv.index("--") + 1 :]
+        if not argv: return None
+        base = os.path.basename(argv[0])
     i = 1
-    if argv and argv[0].endswith("kitten"):
+    if base == "kitten":
         if len(argv) < 2 or argv[1] != "ssh": return None
         i = 2
-    elif not argv or not argv[0].endswith("ssh"): return None
+    elif base != "ssh": return None
     while i < len(argv):
         a = argv[i]
         if a == "--": return argv[i+1] if i+1 < len(argv) else None
@@ -164,11 +173,27 @@ fi
 host=${host:-${SSHPASTE_HOST:-}}
 [ -n "$host" ] || die "no host: pass one, or set SSHPASTE_HOST, or run from a kitty window that is ssh'd somewhere"
 
-# Local port of that ssh connection, so the remote side can find the tmux
-# client that was attached through it (its SSH_CONNECTION carries the port).
+# Local port of that ssh connection (or child ssh under tmux-scroll-proxy), so
+# the remote side can find the tmux client attached through it (SSH_CONNECTION).
 port=
 if [ -n "$ssh_pid" ] && command -v ss >/dev/null; then
-  port=$(ss -Htnp 2>/dev/null | awk -v p="pid=$ssh_pid," '$0 ~ p && $1=="ESTAB" {sub(/.*:/,"",$4); print $4; exit}' || true)
+  port=$(python3 -I - "$ssh_pid" <<'PY' 2>/dev/null || true
+import glob, re, subprocess, sys
+seen, queue = set(), [int(sys.argv[1])]
+while queue:
+    p = queue.pop(0)
+    if p in seen: continue
+    seen.add(p)
+    for path in glob.glob(f"/proc/{p}/task/*/children"):
+        try: queue.extend(int(x) for x in open(path).read().split() if int(x) not in seen)
+        except OSError: pass
+pat = re.compile(r"pid=(" + "|".join(str(p) for p in seen) + r"),")
+for line in subprocess.check_output(["ss", "-Htnp"], text=True, stderr=subprocess.DEVNULL).splitlines():
+    parts = line.split()
+    if len(parts) >= 4 and parts[0] == "ESTAB" and pat.search(line) and ":" in parts[3]:
+        print(parts[3].rsplit(":", 1)[1]); break
+PY
+  )
 fi
 
 # ---- 4. upload + type the path in one ssh round trip ------------------------
