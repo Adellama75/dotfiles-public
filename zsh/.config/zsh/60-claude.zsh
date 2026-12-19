@@ -93,6 +93,7 @@ function agy {
 }
 
 alias gc='agy --dangerously-skip-permissions'
+alias fh='freehand'
 
 # --- let unmatched globs (e.g. "file?") pass through literally instead of erroring,
 #     so command_not_found_handler can route them to claude ---
