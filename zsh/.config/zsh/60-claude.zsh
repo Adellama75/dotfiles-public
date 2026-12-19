@@ -93,6 +93,7 @@ function agy {
 }
 
 alias gc='agy --dangerously-skip-permissions'
+alias neon='agy --dangerously-skip-permissions --model gemini-4-neon --effort xhigh'
 alias fh='freehand'
 
 # --- let unmatched globs (e.g. "file?") pass through literally instead of erroring,
