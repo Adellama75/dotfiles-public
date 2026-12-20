@@ -5,42 +5,31 @@
 # Safety guards:
 # - Never targets `codex app-server` (the shared managed daemon) or headless subcommands
 #   (exec, review, queue, mcp, etc.) — only an interactive TUI codex attached to a /dev/pts/*.
+# - Under the shared daemon the hook is not a child of the TUI; tui-find.sh works out which window
+#   the prompt came from and refuses to guess when two are equally likely.
 # - Uses the fd-3 handshake with `setsid -f` so the closer survives Codex SIGKILLing the hook.
 
-prompt=$(jq -r '.prompt // empty' 2>/dev/null)
-[[ ${prompt//[[:space:]]/} == q ]] || exit 0
+IFS= read -r -d '' input || true
 
-# Walk up /proc to the nearest interactive codex TUI binary.
-pid=$$
-found=0
-while (( pid > 1 )); do
-  exe=$(readlink "/proc/$pid/exe" 2>/dev/null)
-  base=${exe##*/}
-  base=${base% (deleted)}
-  if [[ $base == codex ]]; then
-    interactive=1
-    idx=0
-    while IFS= read -r -d '' arg; do
-      if (( idx > 0 )); then
-        case "$arg" in
-          --) break ;;
-          app-server|exec|e|review|mcp|queue|login|logout|cloud|debug|sandbox|doctor|update|features|completion|exec-server|remote-control|archive|delete|unarchive|migrate-rollouts)
-            interactive=0; break ;;
-        esac
-      fi
-      (( ++idx ))
-    done <"/proc/$pid/cmdline" 2>/dev/null
-    fd0=$(readlink "/proc/$pid/fd/0" 2>/dev/null)
-    if (( interactive )) && [[ $fd0 == /dev/pts/* ]]; then
-      found=1
-      break
-    fi
-  fi
-  stat=$(cat "/proc/$pid/stat" 2>/dev/null) || { pid=1; break; }
-  stat=${stat##*) }
-  read -r _ pid _ <<<"$stat"
-done
-(( found )) || exit 0
+# Pure-bash fast path: every prompt runs this hook, so skip the rest without spawning jq.
+re='"prompt"[[:space:]]*:[[:space:]]*"([[:space:]]|\\[nrt])*q([[:space:]]|\\[nrt])*"'
+[[ $input =~ $re ]] || exit 0
+prompt=$(jq -r '.prompt // empty' <<<"$input" 2>/dev/null)
+[[ ${prompt//[[:space:]]/} == q ]] || exit 0
+cwd=$(jq -r '.cwd // empty' <<<"$input" 2>/dev/null)
+
+# Find the TUI the prompt was typed into: an ancestor when Codex runs hooks itself, a client of the
+# shared daemon otherwise (see tui-find.sh). readlink -f: this file is a stow symlink into the repo.
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/tui-find.sh" || exit 0
+codex_tui_find "$cwd"
+case $? in
+  0) ;;
+  2) echo "q: two Codex windows had input in the last few seconds, so it's unclear which one to close. Try q again in ~15 s, or use /quit." >&2
+     exit 2 ;;
+  *) exit 0 ;;
+esac
+pid=$tui_pid
+codex_tui_env   # TMUX, TMUX_PANE of the TUI, not of this hook (under the daemon they'd be someone else's)
 
 # session leader of codex's terminal = the shell that owns it; only HUP a shell
 stat=$(cat "/proc/$pid/stat" 2>/dev/null) || stat=
@@ -52,7 +41,8 @@ exec 3< <(
   setsid -f bash -c '
     printf "ok\n" >&3
     exec 3>&-
-    pid=$1 leader=$2 pane=$3
+    pid=$1 leader=$2 pane=$3 sock=$4
+    tmux() { if [ -n "$sock" ]; then command tmux -S "$sock" "$@"; else command tmux "$@"; fi; }
     wait_codex() { for _ in $(seq 40); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.05; done; return 1; }
     if [ -n "$pane" ] && command -v tmux >/dev/null; then
       s=$(tmux display -p -t "$pane" "#{session_id}") || exit 0
@@ -71,7 +61,7 @@ exec 3< <(
       wait_codex || kill -HUP "$pid" 2>/dev/null || true
       kill -HUP "$leader" 2>/dev/null || true
     fi
-  ' _ "$pid" "$leader" "${TMUX_PANE:-}" 3>&1 </dev/null >/dev/null 2>&1
+  ' _ "$pid" "$leader" "${TMUX_PANE:-}" "${TMUX%%,*}" 3>&1 </dev/null >/dev/null 2>&1
 )
 read -r -t 2 _ <&3
 exec 3<&-

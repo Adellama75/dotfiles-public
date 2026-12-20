@@ -18,53 +18,23 @@ case "$parsed" in
   *) exit 0 ;;
 esac
 
-# Walk up /proc to the nearest interactive codex TUI binary.
-pid=$$
-found=0
-while (( pid > 1 )); do
-  exe=$(readlink "/proc/$pid/exe" 2>/dev/null)
-  base=${exe##*/}
-  base=${base% (deleted)}
-  if [[ $base == codex ]]; then
-    interactive=1
-    idx=0
-    while IFS= read -r -d '' arg; do
-      if (( idx > 0 )); then
-        case "$arg" in
-          --) break ;;
-          app-server|exec|e|review|mcp|queue|login|logout|cloud|debug|sandbox|doctor|update|features|completion|exec-server|remote-control|archive|delete|unarchive|migrate-rollouts)
-            interactive=0; break ;;
-        esac
-      fi
-      (( ++idx ))
-    done <"/proc/$pid/cmdline" 2>/dev/null
-    fd0=$(readlink "/proc/$pid/fd/0" 2>/dev/null)
-    if (( interactive )) && [[ $fd0 == /dev/pts/* ]]; then
-      found=1
-      break
-    fi
-  fi
-  stat=$(cat "/proc/$pid/stat" 2>/dev/null) || { pid=1; break; }
-  stat=${stat##*) }
-  read -r _ pid _ <<<"$stat"
-done
-(( found )) || exit 0
-
-# Recover terminal env vars from the codex process (Codex strips env in hooks).
-if [ -r "/proc/$pid/environ" ]; then
-  while IFS='=' read -r -d '' k v; do
-    case "$k" in
-      TMUX|TMUX_PANE|KITTY_WINDOW_ID|KITTY_LISTEN_ON|KITTY_PID|SSH_CONNECTION|SSH_CLIENT)
-        [ -z "${!k:-}" ] && [ -n "$v" ] && printf -v "$k" '%s' "$v"
-        ;;
-    esac
-  done <"/proc/$pid/environ"
-fi
-
 block_with() {
   printf '%s\n' "$1" >&2
   exit 2
 }
+
+cwd=$(jq -r '.cwd // empty' <<<"$input" 2>/dev/null)
+
+# Find the TUI the prompt was typed into: an ancestor when Codex runs hooks itself, a client of the
+# shared daemon otherwise (see tui-find.sh). readlink -f: this file is a stow symlink into the repo.
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/tui-find.sh" || exit 0
+codex_tui_find "$cwd"
+case $? in
+  0) ;;
+  2) block_with "detach: two Codex windows had input in the last few seconds, so it's unclear which one to detach. Try again in ~15 s." ;;
+  *) exit 0 ;;
+esac
+codex_tui_env   # terminal variables of the TUI, not of this hook (under the daemon they'd be someone else's)
 
 if [ -n "${TMUX_PANE:-}" ] && command -v tmux >/dev/null 2>&1; then
   tmux_args=()

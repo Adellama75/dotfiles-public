@@ -25,7 +25,7 @@ function cc {
   fi
   claude --dangerously-skip-permissions "$@"   # bare `q` quits via ~/.claude/hooks/q-quit.sh
 }
-alias cx='codex --dangerously-bypass-approvals-and-sandbox'
+alias cx='codex --dangerously-bypass-approvals-and-sandbox'   # `codex` is the function below: cx -c, cx -r work
 
 # agy rejects bare positional prompts (reserving positionals for subcommands),
 # so wrap it to default non-subcommand positional args to -i (interactive mode).
@@ -90,6 +90,81 @@ function agy {
 
   local prompt="${(j: :)argv[$i,-1]}"
   command agy "${flags[@]}" -i "$prompt"
+}
+
+# codex speaks its own dialect: continuing is a subcommand (`codex resume --last`), -c means --config
+# and -p means --profile. This wrapper takes the flags cc and agy take, so one set of reflexes works in
+# all three (and in aliases that expand to `codex ...`, like cx):
+#
+#   -c, --continue                      -> codex resume --last
+#   -r, --resume, --conversation [id]   -> codex resume [id]        (no id: the picker)
+#   --fork-session, with -c or -r       -> codex fork ...           (a copy, the original stays as it was)
+#   -p, --print, --prompt "text"        -> codex exec "text"        (answer and exit)
+#   -i, --prompt-interactive "text"     -> codex "text"
+#   --dangerously-skip-permissions      -> --dangerously-bypass-approvals-and-sandbox
+#   --effort <level>                    -> -c model_reasoning_effort="<level>"   (max -> xhigh)
+#   -v                                  -> --version
+#
+# Codex's own meaning wins where the next word settles it: `-c key=value` is still a config override,
+# `-p name` a profile if ~/.codex/name.config.toml exists, `-i file` an image if the file exists.
+# Translation stops at the first word that isn't a flag, so real subcommands (`codex exec -c ...`,
+# `codex mcp ...`) and everything after a prompt pass through untouched.
+unalias codex 2>/dev/null
+function codex {
+  emulate -L zsh
+  local -a out=() rest=()
+  local mode= sub=resume id= arg next i=1 n=$#
+  while (( i <= n )); do
+    arg=$argv[i]
+    next=${argv[i+1]-}
+    case $arg in
+      --) break ;;
+      -c)
+        # a config override starts with a dotted key: model="o3", tui.x=1, projects."/a b".trust_level=...
+        if (( i < n )) && [[ $next =~ '^[[:alnum:]_-]+(\.[[:alnum:]_-]+)*(=|\.")' ]]; then
+          out+=(-c "$next"); (( i += 2 )); continue
+        fi
+        mode=continue ;;
+      --continue) mode=continue ;;
+      -r|--resume|--conversation)
+        mode=resume
+        if (( i < n )) && [[ $next != -* ]]; then id=$next; (( i++ )); fi ;;
+      --resume=*|--conversation=*) mode=resume; id=${arg#*=} ;;
+      --fork-session) sub=fork ;;
+      -p)
+        if (( i < n )) && [[ -f ${CODEX_HOME:-$HOME/.codex}/$next.config.toml ]]; then
+          out+=(-p "$next"); (( i += 2 )); continue
+        fi
+        mode=print ;;
+      --print|--prompt) mode=print ;;
+      -i)
+        if (( i < n )) && [[ -e ${next%%,*} ]]; then
+          out+=(-i "$next"); (( i += 2 )); continue
+        fi ;;                              # agy's -i: the prompt is the next word, nothing to add
+      --prompt-interactive) ;;
+      --dangerously-skip-permissions) out+=(--dangerously-bypass-approvals-and-sandbox) ;;
+      --effort)
+        if (( i < n )); then out+=(-c "model_reasoning_effort=\"${next/#%max/xhigh}\""); (( i++ )); fi ;;
+      --effort=*) next=${arg#*=}; out+=(-c "model_reasoning_effort=\"${next/#%max/xhigh}\"") ;;
+      -v) out+=(--version) ;;
+      # codex flags that take a value: keep the pair together so the value isn't read as the prompt
+      --config|--enable|--disable|--remote|--remote-auth-token-env|--image|-m|--model|--local-provider|\
+      --profile|-s|--sandbox|-C|--cd|--add-dir|-a|--ask-for-approval)
+        out+=("$arg")
+        if (( i < n )); then out+=("$next"); (( i++ )); fi ;;
+      -*) out+=("$arg") ;;
+      *) break ;;
+    esac
+    (( i++ ))
+  done
+  rest=("${(@)argv[i,-1]}")
+
+  case $mode in
+    continue) command codex $sub --last "${out[@]}" "${rest[@]}" ;;
+    resume)   command codex $sub ${id:+"$id"} "${out[@]}" "${rest[@]}" ;;
+    print)    command codex exec "${out[@]}" "${rest[@]}" ;;
+    *)        command codex "${out[@]}" "${rest[@]}" ;;
+  esac
 }
 
 alias gc='agy --dangerously-skip-permissions'
