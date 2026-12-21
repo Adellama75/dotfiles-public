@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -483,6 +484,108 @@ def _gemini_bucket_window(bucket: dict[str, Any]) -> tuple[str, int | None]:
     return name, None
 
 
+# Google One tier ids from loadCodeAssist's paidTier. Multipliers are relative to
+# AI Pro; "ultra-lite" is the $99.99 Ultra 5x, plain "ultra" the $199.99 Ultra 20x.
+GEMINI_TIERS = {
+    "g1-pro-tier": "AI Pro 1x",
+    "g1-ultra-lite-tier": "Ultra 5x",
+    "g1-ultra-tier": "Ultra 20x",
+    "free-tier": "Free",
+}
+GEMINI_TIER_TTL_S = 6 * 3600
+
+
+def _usage_cache_dir() -> Path:
+    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "usage-cli"
+
+
+def _write_private_json(path: Path, obj: Any) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(obj))
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _agy_oauth_clients(agy_bin: str) -> list[tuple[str, str]]:
+    """OAuth client id/secret pairs compiled into agy (cached per binary build).
+
+    agy refreshes its access token in memory and never writes it back, so the saved
+    token is usually expired; refreshing needs agy's own (public, installed-app) client.
+    """
+    real = Path(os.path.realpath(agy_bin))
+    st = real.stat()
+    key = f"{real}:{st.st_size}:{int(st.st_mtime)}"
+    cache = _usage_cache_dir() / "agy-client.json"
+    try:
+        obj = json.loads(cache.read_text())
+        if obj.get("key") == key and obj.get("pairs"):
+            return [tuple(x) for x in obj["pairs"]]
+    except Exception:
+        pass
+    import re
+
+    data = real.read_bytes()
+    ids = sorted({m.group().decode() for m in re.finditer(rb"\d{6,}-[a-z0-9]{20,}\.apps\.googleusercontent\.com", data)})
+    # Go packs strings back to back, so take exactly the 28 chars after the prefix.
+    secrets = sorted({m.group().decode() for m in re.finditer(rb"GOCSPX-[A-Za-z0-9_-]{28}", data)})
+    return [(i, sec) for i in ids for sec in secrets]
+
+
+def _agy_access_token(agy_bin: str, timeout: float) -> str:
+    tok_path = Path.home() / ".gemini/antigravity-cli/antigravity-oauth-token"
+    refresh = (json.loads(tok_path.read_text()).get("token") or {}).get("refresh_token")
+    if not refresh:
+        raise RuntimeError("no refresh token in agy's token file")
+    pairs = _agy_oauth_clients(agy_bin)
+    for cid, sec in pairs:
+        body = urllib.parse.urlencode(
+            {"client_id": cid, "client_secret": sec, "refresh_token": refresh, "grant_type": "refresh_token"}
+        ).encode()
+        try:
+            with urllib.request.urlopen(
+                urllib.request.Request("https://oauth2.googleapis.com/token", data=body), timeout=timeout
+            ) as resp:
+                access = json.loads(resp.read().decode())["access_token"]
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400, 401):  # wrong client for this token: try the next pair
+                continue
+            raise
+        real = Path(os.path.realpath(agy_bin))
+        st = real.stat()
+        _write_private_json(
+            _usage_cache_dir() / "agy-client.json",
+            {"key": f"{real}:{st.st_size}:{int(st.st_mtime)}", "pairs": [[cid, sec]]},
+        )
+        return access
+    raise RuntimeError("no agy OAuth client accepted the refresh token")
+
+
+def _gemini_plan(agy_bin: str, timeout: float) -> str | None:
+    cache = _usage_cache_dir() / "gemini-tier.json"
+    try:
+        obj = json.loads(cache.read_text())
+        if time.time() - float(obj["fetched_at"]) < GEMINI_TIER_TTL_S:
+            return obj["plan"]
+    except Exception:
+        pass
+    access = _agy_access_token(agy_bin, timeout)
+    req = urllib.request.Request(
+        "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+        data=json.dumps({"metadata": {"ideType": "ANTIGRAVITY", "pluginType": "GEMINI"}}).encode(),
+        headers={"Authorization": f"Bearer {access}", "Content-Type": "application/json", "User-Agent": "antigravity"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode())
+    tier = data.get("paidTier") or data.get("currentTier") or {}
+    plan = GEMINI_TIERS.get(tier.get("id") or "") or tier.get("name")
+    _write_private_json(cache, {"fetched_at": time.time(), "plan": plan})
+    return plan
+
+
 def fetch_gemini(timeout: float = 15.0) -> ProviderUsage:
     agy_bin = _find_bin(
         "agy",
@@ -494,6 +597,17 @@ def fetch_gemini(timeout: float = 15.0) -> ProviderUsage:
     if not agy_bin:
         return ProviderUsage(id="gemini", name="Gemini", error="agy binary not found")
 
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        plan_fut = pool.submit(_gemini_plan, agy_bin, timeout)
+        res = _fetch_gemini_usage(agy_bin, timeout)
+        try:
+            res.plan = plan_fut.result()
+        except Exception:
+            pass
+    return res
+
+
+def _fetch_gemini_usage(agy_bin: str, timeout: float) -> ProviderUsage:
     try:
         proc = subprocess.run(
             [agy_bin, "usage", "--json"],
