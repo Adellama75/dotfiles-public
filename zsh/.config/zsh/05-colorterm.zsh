@@ -3,4 +3,4 @@
 # it (e.g. Claude Code's mascot) then fall back to 256 colours and desaturate.
 # Only set it if it's not already set, so a genuinely non-truecolor terminal wins.
 export COLORTERM="${COLORTERM:-truecolor}"
-# (Claude Code needs its own flag on top of this inside tmux — see 60-claude.zsh.)
+# This is what makes Claude Code use 24-bit colour inside tmux (see 60-claude.zsh).

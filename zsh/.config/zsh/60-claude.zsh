@@ -1,8 +1,7 @@
 # --- truecolor inside tmux ---
-# Claude Code clamps to 256 colours whenever it runs inside tmux (a legacy guard,
-# regardless of TERM/COLORTERM/FORCE_COLOR), which desaturates its mascot/theme.
-# Our tmux passes full 24-bit through to kitty, so opt back into truecolor. This is
-# the ONLY lever that works — it's a Claude-Code-specific env var, not a terminal one.
+# Claude Code <= 2.1.326 clamped to 256 colours inside tmux unless this flag was set. Since ~2.1.339 the
+# flag does nothing and COLORTERM=truecolor (05-colorterm.zsh, and tmux's global env) is what counts
+# (tested 2.1.354, 21 Dec 2026). Kept in case an older build runs.
 export CLAUDE_CODE_TMUX_TRUECOLOR=1
 
 # --- AI CLIs ---
