@@ -23,8 +23,8 @@ pick changes up within 15 min. Only
 - `test/q-quit-test.sh`: end-to-end tests (see Testing).
 - `.claude/priority.py`: the status line, "<machine> | <the one thing to prioritise>" (ported from Mia's on doe).
   `set <text> [--until "YYYY-MM-DD HH:MM"]` / `clear` / `show` / `line`; state is per machine in
-  `~/.local/state/claude-priority.json`. The script adds `statusLine` to `settings.json` on `set` and removes it on `clear`/expiry, because Claude Code
-  draws an empty row for a status line that prints nothing.
+  `~/.local/state/claude-priority.json`. With no priority it shows just the machine name, so every session says
+  which machine it is on. `set`/`clear`/`sync` add `statusLine` to `settings.json` (and agy's) if missing.
 
 `settings.json` is NOT tracked: it is per machine and Claude Code rewrites it.
 

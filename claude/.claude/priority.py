@@ -8,11 +8,9 @@ The priority is a judgement, so a Claude session (or you) sets it; this file onl
   priority.py show                                      the stored priority and when it runs out
   priority.py line                                      the status line (what ~/.claude/settings.json runs)
 
-`line` prints "<machine> | <text>", or nothing when nothing is stored or it has run out (a stale priority is worse
-than none). It never fails: any error prints nothing.
-Claude Code draws a row for the status line even when it prints nothing, so the `statusLine` entry in
-~/.claude/settings.json only exists while a priority is set: `set` adds it, `clear` removes it, and `line` removes it
-when the priority has run out.
+`line` prints "<machine> | <text>", or just "<machine>" when nothing is stored or it has run out (a stale priority is
+worse than none), so every session shows which machine it is on. It never fails: any error prints the machine name.
+`set`, `clear` and `sync` make sure the `statusLine` entry exists in ~/.claude/settings.json (and agy's).
 Stored per machine in ~/.local/state/claude-priority.json.
 Ported from Mia's tools/priority.py on doe, 16 Nov 2026.
 """
@@ -87,7 +85,7 @@ def current():
 def line():
     name = socket.gethostname().lower()
     p = current()
-    return f"{name} | {p['text']}" if p else ""  # nothing set: print nothing, so the bar takes no row
+    return f"{name} | {p['text']}" if p else name
 
 
 def main(argv):
@@ -95,13 +93,9 @@ def main(argv):
     cmd = argv.pop(0) if argv else "show"
     if cmd == "line":
         try:
-            out = line()
-            if out:
-                print(out)
-            else:
-                bar(False)  # run out: take the empty row away
+            print(line())
         except Exception:
-            pass
+            print(socket.gethostname().lower())
         return 0
     if cmd == "set":
         until = datetime.datetime.now() + datetime.timedelta(hours=36)
@@ -125,11 +119,11 @@ def main(argv):
             os.remove(FILE)
         except OSError:
             pass
-        bar(False)
+        bar(True)
         print("priority cleared")
         return 0
     if cmd == "sync":
-        bar(bool(current()))
+        bar(True)
         return 0
     if cmd == "show":
         p = load()
