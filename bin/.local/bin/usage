@@ -1,0 +1,918 @@
+#!/usr/bin/env python3
+"""Check Codex, Gemini (agy), and Claude usage meters in one command."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import select
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+# ANSI styling
+_RESET = "\033[0m"
+_BOLD = "\033[1m"
+_DIM = "\033[2m"
+_RED = "\033[31m"
+_GREEN = "\033[32m"
+_YELLOW = "\033[33m"
+
+BAR_WIDTH = 20
+ALL_PROVIDERS = ("codex", "gemini", "claude")
+PROVIDER_ALIASES = {
+    "codex": "codex",
+    "cx": "codex",
+    "openai": "codex",
+    "gemini": "gemini",
+    "agy": "gemini",
+    "gc": "gemini",
+    "antigravity": "gemini",
+    "claude": "claude",
+    "cc": "claude",
+    "anthropic": "claude",
+}
+
+
+@dataclass
+class WindowMeter:
+    label: str
+    used_pct: float
+    resets_at: datetime | None = None
+    window_mins: int | None = None
+
+    @property
+    def left_pct(self) -> float:
+        return max(0.0, min(100.0, 100.0 - self.used_pct))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "label": self.label,
+            "used_pct": round(self.used_pct, 2),
+            "left_pct": round(self.left_pct, 2),
+            "resets_at": self.resets_at.isoformat() if self.resets_at else None,
+            "window_mins": self.window_mins,
+        }
+
+
+@dataclass
+class ProviderUsage:
+    id: str
+    name: str
+    plan: str | None = None
+    windows: list[WindowMeter] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    error: str | None = None
+    cached: bool = False
+    raw: Any = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": self.id,
+            "name": self.name,
+            "plan": self.plan,
+            "windows": [w.to_dict() for w in self.windows],
+            "notes": self.notes,
+            "error": self.error,
+        }
+        if self.cached:
+            out["cached"] = True
+        return out
+
+
+def _clamp_pct(val: float) -> float:
+    return max(0.0, min(100.0, float(val)))
+
+
+def _parse_iso(ts: str | None) -> datetime | None:
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _parse_epoch(ts: Any) -> datetime | None:
+    if not isinstance(ts, (int, float)) or ts <= 0:
+        return None
+    # Handle millisecond epochs defensively.
+    secs = ts / 1000.0 if ts > 1e12 else float(ts)
+    try:
+        return datetime.fromtimestamp(secs, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _format_window_mins(mins: int | None) -> str:
+    if not mins or mins <= 0:
+        return "limit"
+    if mins % 1440 == 0:
+        return f"{mins // 1440}d"
+    if mins % 60 == 0:
+        return f"{mins // 60}h"
+    return f"{mins}m"
+
+
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if days > 0:
+        return f"{days}d {hours}h" if hours else f"{days}d"
+    if hours > 0:
+        return f"{hours}h {mins}m" if mins else f"{hours}h"
+    return f"{mins}m"
+
+
+def _format_reset(reset_utc: datetime, now_utc: datetime) -> str:
+    remaining = (reset_utc - now_utc).total_seconds()
+    if remaining <= 0:
+        return "resets soon"
+    local_reset = reset_utc.astimezone()
+    local_now = now_utc.astimezone()
+    if local_reset.date() == local_now.date():
+        clock = local_reset.strftime("%H:%M")
+    elif (local_reset.date() - local_now.date()).days < 7:
+        clock = local_reset.strftime("%a %H:%M")
+    else:
+        clock = f"{local_reset.strftime('%b')} {local_reset.day} {local_reset.strftime('%H:%M')}"
+    return f"resets {clock} ({_format_duration(remaining)})"
+
+
+def _format_short_date(dt_utc: datetime) -> str:
+    local = dt_utc.astimezone()
+    return f"{local.strftime('%b')} {local.day}"
+
+
+def _format_codex_plan(plan: str | None) -> str | None:
+    if not plan:
+        return None
+    mapping = {
+        "prolite": "Pro Lite",
+        "pro": "Pro",
+        "plus": "Plus",
+        "team": "Team",
+        "enterprise": "Enterprise",
+        "free": "Free",
+        "edu": "Edu",
+    }
+    return mapping.get(plan.lower(), plan.replace("_", " ").title())
+
+
+def _format_claude_plan(sub: str | None, tier: str | None) -> str | None:
+    if isinstance(tier, str) and tier:
+        t = tier.lower()
+        if "max_20x" in t:
+            return "Max 20x"
+        if "max_5x" in t:
+            return "Max 5x"
+        if "max" in t:
+            return "Max"
+        if "pro" in t:
+            return "Pro"
+        if "team" in t:
+            return "Team"
+        if "enterprise" in t:
+            return "Enterprise"
+    if isinstance(sub, str) and sub:
+        return sub.replace("_", " ").title()
+    return None
+
+
+def _find_bin(name: str, extra_paths: tuple[Path, ...] = ()) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    for candidate in extra_paths:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Codex
+# ---------------------------------------------------------------------------
+
+
+def _codex_from_app_server(codex_bin: str, timeout: float = 10.0) -> dict[str, Any]:
+    proc = subprocess.Popen(
+        [codex_bin, "app-server", "--stdio"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        messages = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"clientInfo": {"name": "usage-cli", "version": "1.0"}},
+            },
+            {"jsonrpc": "2.0", "method": "initialized", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}},
+        ]
+        for msg in messages:
+            proc.stdin.write(json.dumps(msg) + "\n")
+        proc.stdin.flush()
+
+        deadline = time.monotonic() + timeout
+        fd = proc.stdout.fileno()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("codex app-server timed out")
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                raise TimeoutError("codex app-server timed out")
+            line = proc.stdout.readline()
+            if not line:
+                err_txt = proc.stderr.read().strip() if proc.stderr else ""
+                raise RuntimeError(err_txt or "codex app-server exited before replying")
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("id") == 2:
+                if "error" in obj and obj["error"]:
+                    err = obj["error"]
+                    msg_txt = err.get("message") if isinstance(err, dict) else str(err)
+                    raise RuntimeError(msg_txt or "codex app-server error")
+                return obj.get("result") or {}
+    finally:
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+
+
+def _codex_from_http(timeout: float = 10.0) -> dict[str, Any]:
+    codex_home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+    auth_path = codex_home / "auth.json"
+    if not auth_path.is_file():
+        raise FileNotFoundError(f"not logged in ({auth_path} not found)")
+    auth = json.loads(auth_path.read_text())
+    tokens = auth.get("tokens") or {}
+    token = tokens.get("access_token")
+    if not token:
+        raise RuntimeError("no OAuth access token in ~/.codex/auth.json")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "User-Agent": "codex-cli",
+        "Accept": "application/json",
+    }
+    account_id = tokens.get("account_id")
+    if account_id:
+        headers["ChatGPT-Account-Id"] = account_id
+    req = urllib.request.Request("https://chatgpt.com/backend-api/wham/usage", headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+
+def _parse_codex_app_server(result: dict[str, Any]) -> ProviderUsage:
+    usage = ProviderUsage(id="codex", name="Codex", raw=result)
+    by_id = result.get("rateLimitsByLimitId")
+    entries: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(by_id, dict) and by_id:
+        ordered_keys = sorted(by_id.keys(), key=lambda k: (0 if k == "codex" else 1, k))
+        for key in ordered_keys:
+            val = by_id.get(key)
+            if isinstance(val, dict):
+                entries.append((key, val))
+    elif isinstance(result.get("rateLimits"), dict):
+        rl = result["rateLimits"]
+        entries.append((rl.get("limitId") or "codex", rl))
+
+    for limit_id, entry in entries:
+        if usage.plan is None and entry.get("planType"):
+            usage.plan = _format_codex_plan(entry.get("planType"))
+
+        prefix = ""
+        if limit_id != "codex":
+            prefix = entry.get("limitName") or limit_id
+
+        group_windows: list[WindowMeter] = []
+        for key in ("primary", "secondary"):
+            w = entry.get(key)
+            if not isinstance(w, dict) or w.get("usedPercent") is None:
+                continue
+            mins = w.get("windowDurationMins")
+            win_label = _format_window_mins(mins if isinstance(mins, int) else None)
+            label = f"{prefix} {win_label}".strip()
+            group_windows.append(
+                WindowMeter(
+                    label=label,
+                    used_pct=_clamp_pct(w["usedPercent"]),
+                    resets_at=_parse_epoch(w.get("resetsAt")),
+                    window_mins=mins if isinstance(mins, int) else None,
+                )
+            )
+        group_windows.sort(key=lambda w: w.window_mins or 10**9)
+        usage.windows.extend(group_windows)
+
+        credits = entry.get("credits")
+        if isinstance(credits, dict):
+            if credits.get("unlimited"):
+                usage.notes.append("credits: unlimited")
+            elif credits.get("hasCredits"):
+                bal = credits.get("balance")
+                if bal is not None and str(bal) not in ("0", "0.0", "0.00"):
+                    usage.notes.append(f"credits: {bal}")
+
+        if entry.get("spendControlReached"):
+            usage.notes.append("spend limit reached")
+        if entry.get("rateLimitReachedType"):
+            usage.notes.append(f"limit reached: {entry['rateLimitReachedType']}")
+
+    reset_credits = result.get("rateLimitResetCredits")
+    if isinstance(reset_credits, dict):
+        avail = reset_credits.get("availableCount") or 0
+        if isinstance(avail, int) and avail > 0:
+            earliest: datetime | None = None
+            for item in reset_credits.get("credits") or []:
+                if isinstance(item, dict) and item.get("status") == "available":
+                    exp = _parse_epoch(item.get("expiresAt"))
+                    if exp and (earliest is None or exp < earliest):
+                        earliest = exp
+            noun = "credit" if avail == 1 else "credits"
+            if earliest:
+                usage.notes.append(f"{avail} free reset {noun} (expires {_format_short_date(earliest)})")
+            else:
+                usage.notes.append(f"{avail} free reset {noun}")
+
+    if result.get("ordinaryUsageAllowed") is False and not any("limit reached" in n for n in usage.notes):
+        usage.notes.append("usage currently blocked by rate limit")
+
+    return usage
+
+
+def _parse_codex_http(data: dict[str, Any]) -> ProviderUsage:
+    usage = ProviderUsage(
+        id="codex",
+        name="Codex",
+        plan=_format_codex_plan(data.get("plan_type")),
+        raw=data,
+    )
+
+    def add_rate_limit(rl: dict[str, Any] | None, prefix: str = "") -> None:
+        if not isinstance(rl, dict):
+            return
+        group_windows: list[WindowMeter] = []
+        for key in ("primary_window", "secondary_window"):
+            w = rl.get(key)
+            if not isinstance(w, dict) or w.get("used_percent") is None:
+                continue
+            secs = w.get("limit_window_seconds")
+            mins = int(secs // 60) if isinstance(secs, (int, float)) and secs > 0 else None
+            win_label = _format_window_mins(mins)
+            label = f"{prefix} {win_label}".strip()
+            group_windows.append(
+                WindowMeter(
+                    label=label,
+                    used_pct=_clamp_pct(w["used_percent"]),
+                    resets_at=_parse_epoch(w.get("reset_at")),
+                    window_mins=mins,
+                )
+            )
+        group_windows.sort(key=lambda w: w.window_mins or 10**9)
+        usage.windows.extend(group_windows)
+
+    add_rate_limit(data.get("rate_limit"))
+    if isinstance(data.get("code_review_rate_limit"), dict):
+        add_rate_limit(data.get("code_review_rate_limit"), prefix="Review")
+    for extra in data.get("additional_rate_limits") or []:
+        if isinstance(extra, dict):
+            name = extra.get("limit_name") or extra.get("metered_feature") or "Extra"
+            add_rate_limit(extra.get("rate_limit") or extra, prefix=name)
+
+    credits = data.get("credits")
+    if isinstance(credits, dict):
+        if credits.get("unlimited"):
+            usage.notes.append("credits: unlimited")
+        elif credits.get("has_credits"):
+            bal = credits.get("balance")
+            if bal is not None and str(bal) not in ("0", "0.0", "0.00"):
+                usage.notes.append(f"credits: {bal}")
+
+    reset_credits = data.get("rate_limit_reset_credits")
+    if isinstance(reset_credits, dict):
+        avail = reset_credits.get("available_count") or 0
+        if isinstance(avail, int) and avail > 0:
+            noun = "credit" if avail == 1 else "credits"
+            usage.notes.append(f"{avail} free reset {noun}")
+
+    return usage
+
+
+def fetch_codex(timeout: float = 10.0) -> ProviderUsage:
+    codex_bin = _find_bin(
+        "codex",
+        (Path.home() / ".local/bin/codex", Path.home() / ".npm-global/bin/codex"),
+    )
+    app_err: Exception | None = None
+    if codex_bin:
+        try:
+            return _parse_codex_app_server(_codex_from_app_server(codex_bin, timeout=timeout))
+        except Exception as exc:
+            app_err = exc
+
+    try:
+        return _parse_codex_http(_codex_from_http(timeout=timeout))
+    except Exception as http_exc:
+        if isinstance(http_exc, urllib.error.HTTPError) and http_exc.code == 401:
+            msg = "token expired (run `codex` to refresh)"
+        elif app_err is not None:
+            msg = f"{app_err}"
+        else:
+            msg = f"{http_exc}"
+        return ProviderUsage(id="codex", name="Codex", error=msg)
+
+
+# ---------------------------------------------------------------------------
+# Gemini (agy)
+# ---------------------------------------------------------------------------
+
+
+def _gemini_group_prefix(name: str) -> str:
+    low = name.strip().lower()
+    if low in ("gemini models", "gemini"):
+        return ""
+    if "claude" in low and "gpt" in low:
+        return "Claude/GPT"
+    return name.strip()
+
+
+def _gemini_bucket_window(bucket: dict[str, Any]) -> tuple[str, int | None]:
+    win = str(bucket.get("window") or "").strip().lower()
+    if win == "5h":
+        return "5h", 300
+    if win in ("weekly", "7d"):
+        return "7d", 10080
+    if win in ("daily", "24h", "1d"):
+        return "24h", 1440
+    name = str(bucket.get("name") or bucket.get("id") or "limit").strip()
+    return name, None
+
+
+def fetch_gemini(timeout: float = 15.0) -> ProviderUsage:
+    agy_bin = _find_bin(
+        "agy",
+        (
+            Path.home() / ".local/bin/agy",
+            Path.home() / ".gemini/antigravity-cli/bin/agy",
+        ),
+    )
+    if not agy_bin:
+        return ProviderUsage(id="gemini", name="Gemini (agy)", error="agy binary not found")
+
+    try:
+        proc = subprocess.run(
+            [agy_bin, "usage", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return ProviderUsage(id="gemini", name="Gemini (agy)", error="agy usage timed out")
+    except OSError as exc:
+        return ProviderUsage(id="gemini", name="Gemini (agy)", error=str(exc))
+
+    raw_out = (proc.stdout or "").strip()
+    payload: dict[str, Any] | None = None
+    if raw_out:
+        try:
+            payload = json.loads(raw_out)
+        except json.JSONDecodeError:
+            for line in reversed(raw_out.splitlines()):
+                line = line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        payload = json.loads(line)
+                        break
+                    except json.JSONDecodeError:
+                        continue
+
+    if not isinstance(payload, dict):
+        err_msg = (proc.stderr or raw_out or f"agy exited {proc.returncode}").strip()
+        return ProviderUsage(id="gemini", name="Gemini (agy)", error=err_msg.splitlines()[-1])
+
+    if payload.get("status") != "SUCCESS":
+        err_msg = payload.get("error") or payload.get("response") or proc.stderr or "agy usage failed"
+        return ProviderUsage(id="gemini", name="Gemini (agy)", error=str(err_msg).strip())
+
+    cmd_data = (payload.get("command") or {}).get("data") or {}
+    usage = ProviderUsage(id="gemini", name="Gemini (agy)", raw=cmd_data)
+    groups = cmd_data.get("groups") or []
+
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        prefix = _gemini_group_prefix(str(group.get("name") or ""))
+        group_windows: list[WindowMeter] = []
+        for bucket in group.get("buckets") or []:
+            if not isinstance(bucket, dict):
+                continue
+            rem = bucket.get("remaining_fraction")
+            if not isinstance(rem, (int, float)):
+                continue
+            win_label, mins = _gemini_bucket_window(bucket)
+            label = f"{prefix} {win_label}".strip()
+            used_pct = _clamp_pct((1.0 - float(rem)) * 100.0)
+            group_windows.append(
+                WindowMeter(
+                    label=label,
+                    used_pct=used_pct,
+                    resets_at=_parse_iso(bucket.get("reset_time")),
+                    window_mins=mins,
+                )
+            )
+        group_windows.sort(key=lambda w: w.window_mins or 10**9)
+        usage.windows.extend(group_windows)
+
+    if not usage.windows:
+        resp_txt = str(payload.get("response") or "").strip()
+        if resp_txt:
+            usage.notes.append(resp_txt.splitlines()[0])
+
+    return usage
+
+
+# ---------------------------------------------------------------------------
+# Claude
+# ---------------------------------------------------------------------------
+
+
+def _claude_cache_path() -> Path:
+    xdg_cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    return xdg_cache / "usage-cli" / "claude.json"
+
+
+def _save_claude_cache(data: dict[str, Any]) -> None:
+    path = _claude_cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"fetched_at": time.time(), "data": data}))
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _load_claude_cache(max_age_s: float = 86400.0) -> tuple[dict[str, Any], float] | None:
+    path = _claude_cache_path()
+    try:
+        obj = json.loads(path.read_text())
+        fetched_at = float(obj["fetched_at"])
+        data = obj["data"]
+        age = max(0.0, time.time() - fetched_at)
+        if isinstance(data, dict) and age <= max_age_s:
+            return data, age
+    except Exception:
+        pass
+    return None
+
+
+def _parse_claude_data(data: dict[str, Any], plan: str | None) -> ProviderUsage:
+    usage = ProviderUsage(id="claude", name="Claude", plan=plan, raw=data)
+
+    for key, label, mins in (("five_hour", "5h", 300), ("seven_day", "7d", 10080)):
+        entry = data.get(key)
+        if isinstance(entry, dict):
+            pct = entry.get("utilization_precise")
+            if not isinstance(pct, (int, float)):
+                pct = entry.get("utilization")
+            if isinstance(pct, (int, float)):
+                usage.windows.append(
+                    WindowMeter(
+                        label=label,
+                        used_pct=_clamp_pct(pct),
+                        resets_at=_parse_iso(entry.get("resets_at")),
+                        window_mins=mins,
+                    )
+                )
+
+    seen_scoped: set[str] = set()
+    limits = data.get("limits")
+    if isinstance(limits, list):
+        for lim in limits:
+            if not isinstance(lim, dict):
+                continue
+            scope = lim.get("scope")
+            model = scope.get("model") if isinstance(scope, dict) else None
+            name = model.get("display_name") if isinstance(model, dict) else None
+            pct = lim.get("percent_precise")
+            if not isinstance(pct, (int, float)):
+                pct = lim.get("percent")
+            if not name or not isinstance(pct, (int, float)):
+                continue
+            seen_scoped.add(name.lower())
+            group = str(lim.get("group") or "").lower()
+            suffix = "7d" if "week" in group else ("5h" if "session" in group else "")
+            label = f"{name} {suffix}".strip()
+            usage.windows.append(
+                WindowMeter(
+                    label=label,
+                    used_pct=_clamp_pct(pct),
+                    resets_at=_parse_iso(lim.get("resets_at")),
+                    window_mins=10080 if suffix == "7d" else None,
+                )
+            )
+
+    for key, name in (
+        ("seven_day_opus", "Opus"),
+        ("seven_day_sonnet", "Sonnet"),
+        ("seven_day_oauth_apps", "OAuth apps"),
+        ("seven_day_cowork", "Cowork"),
+    ):
+        entry = data.get(key)
+        if name.lower() in seen_scoped or not isinstance(entry, dict):
+            continue
+        pct = entry.get("utilization_precise")
+        if not isinstance(pct, (int, float)):
+            pct = entry.get("utilization")
+        if isinstance(pct, (int, float)):
+            usage.windows.append(
+                WindowMeter(
+                    label=f"{name} 7d",
+                    used_pct=_clamp_pct(pct),
+                    resets_at=_parse_iso(entry.get("resets_at")),
+                    window_mins=10080,
+                )
+            )
+
+    eu = data.get("extra_usage")
+    if isinstance(eu, dict) and eu.get("is_enabled"):
+        used_c = eu.get("used_credits")
+        limit_c = eu.get("monthly_limit")
+        util = eu.get("utilization")
+        curr = eu.get("currency") or "USD"
+        sym = "$" if curr == "USD" else f"{curr} "
+        if isinstance(used_c, (int, float)) and isinstance(limit_c, (int, float)):
+            pct_str = f" ({round(float(util))}%)" if isinstance(util, (int, float)) else ""
+            usage.notes.append(f"extra usage: {sym}{used_c / 100:.2f} / {sym}{limit_c / 100:.2f}{pct_str}")
+        elif isinstance(used_c, (int, float)):
+            usage.notes.append(f"extra usage: {sym}{used_c / 100:.2f}")
+
+    return usage
+
+
+def fetch_claude(timeout: float = 10.0) -> ProviderUsage:
+    claude_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
+    creds_path = claude_dir / ".credentials.json"
+    if not creds_path.is_file():
+        return ProviderUsage(id="claude", name="Claude", error=f"not logged in ({creds_path} not found)")
+
+    try:
+        creds = json.loads(creds_path.read_text())
+    except Exception as exc:
+        return ProviderUsage(id="claude", name="Claude", error=f"failed to read credentials: {exc}")
+
+    oauth = creds.get("claudeAiOauth")
+    if not isinstance(oauth, dict) or not oauth.get("accessToken"):
+        return ProviderUsage(id="claude", name="Claude", error="no OAuth token in .credentials.json")
+
+    plan = _format_claude_plan(oauth.get("subscriptionType"), oauth.get("rateLimitTier"))
+    token = oauth["accessToken"]
+
+    req = urllib.request.Request(
+        "https://api.anthropic.com/api/oauth/usage",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "anthropic-beta": "oauth-2025-04-20",
+            "User-Agent": "claude-code/2.1",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode())
+        _save_claude_cache(data)
+        return _parse_claude_data(data, plan)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            return ProviderUsage(
+                id="claude",
+                name="Claude",
+                plan=plan,
+                error="token expired (open `claude` to refresh)",
+            )
+        if exc.code == 429:
+            cached = _load_claude_cache()
+            if cached:
+                data, age = cached
+                res = _parse_claude_data(data, plan)
+                res.cached = True
+                res.notes.append(f"cached {_format_duration(age)} ago (API rate-limited 429)")
+                return res
+            return ProviderUsage(id="claude", name="Claude", plan=plan, error="API rate-limited (HTTP 429)")
+        return ProviderUsage(id="claude", name="Claude", plan=plan, error=f"HTTP {exc.code}")
+    except Exception as exc:
+        cached = _load_claude_cache(max_age_s=3600.0)
+        if cached:
+            data, age = cached
+            res = _parse_claude_data(data, plan)
+            res.cached = True
+            res.notes.append(f"cached {_format_duration(age)} ago ({exc})")
+            return res
+        return ProviderUsage(id="claude", name="Claude", plan=plan, error=str(exc))
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+
+def _use_color(no_color_flag: bool) -> bool:
+    if no_color_flag or os.environ.get("NO_COLOR") is not None:
+        return False
+    if os.environ.get("FORCE_COLOR") is not None:
+        return True
+    if not sys.stdout.isatty():
+        return False
+    return os.environ.get("TERM", "") != "dumb"
+
+
+def _severity_color(used_pct: float) -> str:
+    if used_pct >= 85.0:
+        return _RED
+    if used_pct >= 60.0:
+        return _YELLOW
+    return _GREEN
+
+
+def _render_bar(display_pct: float, used_pct: float, color: bool) -> str:
+    filled = int(round(_clamp_pct(display_pct) / 100.0 * BAR_WIDTH))
+    filled = max(0, min(BAR_WIDTH, filled))
+    empty = BAR_WIDTH - filled
+    full_str = "█" * filled
+    empty_str = "░" * empty
+    if not color:
+        return full_str + empty_str
+    sev = _severity_color(used_pct)
+    parts = []
+    if full_str:
+        parts.append(f"{sev}{full_str}{_RESET}")
+    if empty_str:
+        parts.append(f"{_DIM}{empty_str}{_RESET}")
+    return "".join(parts)
+
+
+def render_text(results: list[ProviderUsage], *, show_left: bool, color: bool) -> str:
+    now_utc = datetime.now(timezone.utc)
+    label_width = max(
+        [len(w.label) for r in results for w in r.windows] + [4]
+    )
+    suffix_word = "left" if show_left else "used"
+
+    blocks: list[str] = []
+    for res in results:
+        lines: list[str] = []
+        if color:
+            hdr = f"{_BOLD}{res.name}{_RESET}"
+            if res.plan:
+                hdr += f" {_DIM}({res.plan}){_RESET}"
+        else:
+            hdr = f"{res.name} ({res.plan})" if res.plan else res.name
+        lines.append(hdr)
+
+        if res.error:
+            err_line = f"  {_RED}{res.error}{_RESET}" if color else f"  error: {res.error}"
+            lines.append(err_line)
+        elif not res.windows and not res.notes:
+            empty_line = f"  {_DIM}no usage windows reported{_RESET}" if color else "  no usage windows reported"
+            lines.append(empty_line)
+        else:
+            for w in res.windows:
+                shown_pct = w.left_pct if show_left else w.used_pct
+                pct_int = int(round(shown_pct))
+                bar = _render_bar(shown_pct, w.used_pct, color)
+                pct_txt = f"{pct_int:3d}% {suffix_word}"
+                if color:
+                    pct_txt = f"{_severity_color(w.used_pct)}{pct_txt}{_RESET}"
+                reset_txt = ""
+                if w.resets_at is not None:
+                    rstr = _format_reset(w.resets_at, now_utc)
+                    reset_txt = f"  {_DIM}{rstr}{_RESET}" if color else f"  {rstr}"
+                lines.append(f"  {w.label:<{label_width}}  {bar} {pct_txt}{reset_txt}")
+
+            for note in res.notes:
+                pad = " " * (label_width + 4)
+                if color:
+                    lines.append(f"{pad}{_DIM}{note}{_RESET}")
+                else:
+                    lines.append(f"{pad}{note}")
+
+        blocks.append("\n".join(lines))
+
+    return "\n\n".join(blocks)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="usage",
+        description="Check Codex, Gemini (agy), and Claude usage meters.",
+    )
+    parser.add_argument(
+        "providers",
+        nargs="*",
+        help="Optional subset to check: codex (cx), gemini (agy/gc), claude (cc). Default: all.",
+    )
+    parser.add_argument(
+        "-l",
+        "--left",
+        "--remaining",
+        action="store_true",
+        dest="left",
+        help="Show remaining quota percentage instead of used percentage.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output machine-readable JSON.",
+    )
+    parser.add_argument(
+        "--no-color",
+        action="store_true",
+        help="Disable ANSI colors.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=15.0,
+        help="Per-provider timeout in seconds (default: 15).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    if args.providers:
+        selected: list[str] = []
+        for raw in args.providers:
+            key = PROVIDER_ALIASES.get(raw.lower())
+            if not key:
+                print(
+                    f"usage: unknown provider {raw!r} (choose from: codex, gemini, claude)",
+                    file=sys.stderr,
+                )
+                return 2
+            if key not in selected:
+                selected.append(key)
+    else:
+        selected = list(ALL_PROVIDERS)
+
+    fetchers = {
+        "codex": lambda: fetch_codex(timeout=args.timeout),
+        "gemini": lambda: fetch_gemini(timeout=args.timeout),
+        "claude": lambda: fetch_claude(timeout=args.timeout),
+    }
+
+    results_by_id: dict[str, ProviderUsage] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(selected)) as pool:
+        futs = {pool.submit(fetchers[pid]): pid for pid in selected}
+        for fut in concurrent.futures.as_completed(futs):
+            pid = futs[fut]
+            try:
+                results_by_id[pid] = fut.result()
+            except Exception as exc:
+                results_by_id[pid] = ProviderUsage(id=pid, name=pid.title(), error=str(exc))
+
+    ordered = [results_by_id[pid] for pid in selected]
+
+    if args.json:
+        print(json.dumps({r.id: r.to_dict() for r in ordered}, indent=2))
+    else:
+        print(render_text(ordered, show_left=args.left, color=_use_color(args.no_color)))
+
+    return 1 if any(r.error for r in ordered) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
