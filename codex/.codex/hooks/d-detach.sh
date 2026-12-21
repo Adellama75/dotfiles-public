@@ -12,7 +12,7 @@ IFS= read -r -d '' input || true
 re='"prompt"[[:space:]]*:[[:space:]]*"([[:space:]]|\\[nrt])*(d|detach|/detach)([[:space:]]|\\[nrt])*"'
 [[ $input =~ $re ]] || exit 0
 
-parsed=$(jq -r '(.prompt // "") | gsub("^\\s+|\\s+$"; "")' <<<"$input" 2>/dev/null) || exit 0
+{ IFS= read -r parsed; IFS= read -r cwd; } < <(jq -r '((.prompt // "") | gsub("^\\s+|\\s+$"; "")), (.cwd // "")' <<<"$input" 2>/dev/null) || exit 0
 case "$parsed" in
   d|detach|/detach) ;;
   *) exit 0 ;;
@@ -22,8 +22,6 @@ block_with() {
   printf '%s\n' "$1" >&2
   exit 2
 }
-
-cwd=$(jq -r '.cwd // empty' <<<"$input" 2>/dev/null)
 
 # Find the TUI the prompt was typed into: an ancestor when Codex runs hooks itself, a client of the
 # shared daemon otherwise (see tui-find.sh). readlink -f: this file is a stow symlink into the repo.

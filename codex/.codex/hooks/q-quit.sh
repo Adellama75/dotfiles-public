@@ -14,9 +14,8 @@ IFS= read -r -d '' input || true
 # Pure-bash fast path: every prompt runs this hook, so skip the rest without spawning jq.
 re='"prompt"[[:space:]]*:[[:space:]]*"([[:space:]]|\\[nrt])*q([[:space:]]|\\[nrt])*"'
 [[ $input =~ $re ]] || exit 0
-prompt=$(jq -r '.prompt // empty' <<<"$input" 2>/dev/null)
-[[ ${prompt//[[:space:]]/} == q ]] || exit 0
-cwd=$(jq -r '.cwd // empty' <<<"$input" 2>/dev/null)
+{ IFS= read -r prompt; IFS= read -r cwd; } < <(jq -r '((.prompt // "") | gsub("\\s+"; "")), (.cwd // "")' <<<"$input" 2>/dev/null)
+[[ $prompt == q ]] || exit 0
 
 # Find the TUI the prompt was typed into: an ancestor when Codex runs hooks itself, a client of the
 # shared daemon otherwise (see tui-find.sh). readlink -f: this file is a stow symlink into the repo.
@@ -43,22 +42,22 @@ exec 3< <(
     exec 3>&-
     pid=$1 leader=$2 pane=$3 sock=$4
     tmux() { if [ -n "$sock" ]; then command tmux -S "$sock" "$@"; else command tmux "$@"; fi; }
-    wait_codex() { for _ in $(seq 40); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.05; done; return 1; }
+    wait_codex() { local n=${1:-200}; for ((i=0; i<n; i++)); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.01; done; return 1; }
     if [ -n "$pane" ] && command -v tmux >/dev/null; then
       s=$(tmux display -p -t "$pane" "#{session_id}") || exit 0
       if [ "$(tmux list-panes -s -t "$s" | wc -l)" -le 1 ]; then
         tmux detach-client -s "$s" -E "exit 42"
         kill -TERM "$pid" 2>/dev/null || true
-        wait_codex || kill -HUP "$pid" 2>/dev/null || true
+        wait_codex 200 || kill -HUP "$pid" 2>/dev/null || true
         tmux kill-session -t "$s"
       else
         kill -TERM "$pid" 2>/dev/null || true
-        wait_codex || kill -HUP "$pid" 2>/dev/null || true
+        wait_codex 50 || kill -HUP "$pid" 2>/dev/null || true
         tmux kill-pane -t "$pane"
       fi
     elif [ -n "$leader" ]; then
       kill -TERM "$pid" 2>/dev/null || true
-      wait_codex || kill -HUP "$pid" 2>/dev/null || true
+      wait_codex 15 || true
       kill -HUP "$leader" 2>/dev/null || true
     fi
   ' _ "$pid" "$leader" "${TMUX_PANE:-}" "${TMUX%%,*}" 3>&1 </dev/null >/dev/null 2>&1

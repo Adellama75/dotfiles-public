@@ -67,22 +67,39 @@ codex_tui_find() {
   command -v ss >/dev/null 2>&1 || return 1
   tui_mode=daemon
 
-  # ss -xpH columns: netid state recv-q send-q local-addr local-inode peer-addr peer-inode users:(...)
-  local clients c tty at now fresh=() match=()
-  clients=$(ss -xpH 2>/dev/null | awk -v d="pid=$server," '
-    { loc[NR] = $6; line[NR] = $0 }
-    index($0, d) { peer[$8] = 1 }
-    END {
-      for (i = 1; i <= NR; i++) if (loc[i] in peer) {
-        s = line[i]
-        while (match(s, /pid=[0-9]+/)) { print substr(s, RSTART + 4, RLENGTH - 4); s = substr(s, RSTART + RLENGTH) }
-      }
-    }' | sort -u)
+  # ss -xH (without -p: ~4 ms vs ~100 ms because it skips scanning every unrelated process in /proc).
+  # Columns: netid state recv-q send-q local-addr local-inode peer-addr peer-inode
+  local -A peer_inos=()
+  local ino p c comm fd_target matched
+  while IFS= read -r ino; do
+    [[ -n $ino ]] && peer_inos[$ino]=1
+  done < <(awk '
+    NR == FNR {
+      if (sub(/^socket:\[/, "") && sub(/\]$/, "")) srv[$0] = 1
+      next
+    }
+    ($6 in srv) && $8 != "" && $8 != "0" { peer[$8] = 1 }
+    END { for (k in peer) print k }
+  ' <(find "/proc/$server/fd" -maxdepth 1 -type l -printf '%l\n' 2>/dev/null) <(ss -xH 2>/dev/null))
+  (( ${#peer_inos[@]} )) || return 1
+
+  local tty at now fresh=() match=()
   printf -v now '%(%s)T' -1
-  for c in $clients; do
+  for p in /proc/[0-9]*; do
+    c=${p#/proc/}
+    [[ $c == "$server" ]] && continue
+    read -r comm <"$p/comm" 2>/dev/null || continue
+    [[ $comm == codex ]] || continue
+    matched=0
+    while IFS= read -r fd_target; do
+      [[ $fd_target == socket:\[*\] ]] || continue
+      ino=${fd_target#socket:[}
+      if [[ -n ${peer_inos[${ino%]}]:-} ]]; then matched=1; break; fi
+    done < <(find "$p/fd" -maxdepth 1 -type l -printf '%l\n' 2>/dev/null)
+    (( matched )) || continue
     _codex_kind "$c"
     [[ $kind == tui ]] || continue
-    tty=$(readlink "/proc/$c/fd/0" 2>/dev/null) || continue
+    tty=$(readlink "$p/fd/0" 2>/dev/null) || continue
     at=$(stat -c %X "$tty" 2>/dev/null) || continue
     (( at >= (now / 8 - 1) * 8 )) && fresh+=("$c")
   done

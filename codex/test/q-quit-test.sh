@@ -16,6 +16,13 @@
 #   8. as 7 but in different directories: the session's cwd settles it
 #   9. no tmux (pty): same as 4
 #  10. d-detach: d detaches the tmux client and leaves codex running
+# fast proxy (codex-fast-proxy.py in front of the throwaway daemon)
+#  11. proxy tmux single pane: q detaches with exit 42, kills session, and finishes fast (<0.5s)
+#  12. proxy tmux two panes: q kills only codex's pane
+#  13. proxy two fresh windows in same cwd: SO_PEERCRED closes only the window q was typed into
+#  14. proxy pty (no tmux): q quits codex and the shell behind it quickly (<0.5s)
+#  15. proxy d-detach + follow-up q: d detaches cleanly, codex stays alive and still quits on q
+#  16. proxy zero-downtime SIGUSR1 upgrade: existing TUI stays alive and quits on q while new proxy serves new TUIs
 #
 # Usage: [CODEX_HOOKS_DIR=dir] q-quit-test.sh [trusted-dir]
 #        (trusted-dir defaults to ~/dev; the hooks tested are the stowed ones unless CODEX_HOOKS_DIR is set)
@@ -43,6 +50,7 @@ fh=$(mktemp -d "$HOME/.cache/codex-qq-test-XXXXXX")
 tmux() { command tmux -L "$s" -f /dev/null "$@"; }
 cleanup() {
   tmux kill-server 2>/dev/null
+  python3 "$hooks/codex-fast-proxy.py" --stop --codex-home "$fh/.codex" >/dev/null 2>&1 || true
   if [ -d "$fh/.codex/app-server-daemon" ]; then
     HOME=$fh timeout 30 "$CX" app-server daemon stop >/dev/null 2>&1
     # the daemon's updater loop outlives `daemon stop`
@@ -273,6 +281,135 @@ if [ "$rc" = 0 ] && tmux has-session -t "$s" 2>/dev/null && [ -n "$(tui_pid "$s"
   ok "daemon, d-detach: client detached, codex still running"
 else
   bad "daemon, d-detach: client rc=$rc (want 0), codex pid=[$(tui_pid "$s" 2>/dev/null)]"
+fi
+tmux kill-server 2>/dev/null
+
+# --- fast proxy cases (11-16) -------------------------------------------------
+if [ -r "$hooks/codex-fast-proxy.py" ]; then
+  psock=$(env -u CODEX_HOME HOME="$fh" python3 "$hooks/codex-fast-proxy.py" --ensure --codex-bin "$CX")
+  if [ -z "$psock" ] || [ ! -S "$psock" ]; then
+    bad "proxy: --ensure failed to create socket (got [$psock])"
+  else
+    PROXY="env -u CODEX_HOME HOME=$fh $CX --remote=unix://$psock --dangerously-bypass-approvals-and-sandbox"
+
+    # --- 11: proxy, tmux, single pane + speed check ---------------------------
+    new "$s" "$dir" "$PROXY"
+    ready "$s"
+    (
+      for _ in $(seq 50); do [ -n "$(tmux list-clients -t "$s" 2>/dev/null)" ] && break; sleep 0.05; done
+      tmux send-keys -t "$s" q; sleep 0.1
+      python3 -c 'import time; print(time.monotonic())' > "$tmp/t0"
+      tmux send-keys -t "$s" Enter
+    ) &
+    rc=$(attach "$s"); t1=$(python3 -c 'import time; print(time.monotonic())'); wait
+    dt_ms=$(python3 -c "print(int(($t1 - float(open('$tmp/t0').read())) * 1000))")
+    [ "$rc" = 42 ] && ok "proxy, single pane: client exited 42 (${dt_ms}ms)" || { bad "proxy, single pane: client exited $rc (want 42)"; screen "$s"; }
+    [ "$dt_ms" -lt 600 ] && ok "proxy, single pane: fast (<600ms: ${dt_ms}ms)" || bad "proxy, single pane: too slow (${dt_ms}ms)"
+    gone "$s" && ok "proxy, single pane: session killed" || { bad "proxy, single pane: session survived 6s"; tmux kill-session -t "$s"; }
+
+    # --- 12: proxy, tmux, two panes -------------------------------------------
+    new "$s" "$dir" "$PROXY"
+    pane1=$(tmux display-message -p -t "$s" '#{pane_id}')
+    tmux split-window -t "$s" -c "$dir" "exec sleep 60"
+    submit "$pane1" q
+    for _ in $(seq 60); do [ "$(tmux list-panes -s -t "$s" 2>/dev/null | wc -l)" -le 1 ] && break; sleep 0.05; done
+    panes=$(tmux list-panes -s -t "$s" 2>/dev/null | wc -l)
+    if tmux has-session -t "$s" 2>/dev/null && [ "$panes" -eq 1 ]; then
+      ok "proxy, two panes: codex pane killed, sibling pane survived"
+    else
+      bad "proxy, two panes: expected 1 remaining pane, got $panes"
+    fi
+    tmux kill-server 2>/dev/null
+
+    # --- 13: proxy, two fresh windows in SAME cwd (no ambiguity!) -------------
+    new "$o" "$dir" "$PROXY"; ready "$o"
+    new "$s" "$dir" "$PROXY"; ready "$s"
+    tmux send-keys -t "$o" x
+    submit "$s" q
+    if gone "$s" && tmux has-session -t "$o" 2>/dev/null && [ -n "$(tui_pid "$o")" ]; then
+      ok "proxy, two fresh windows in same cwd: SO_PEERCRED closed only the right window"
+    else
+      bad "proxy, two fresh windows in same cwd: s_alive=$(tmux has-session -t "$s" 2>/dev/null && echo yes || echo no), o_pid=[$(tui_pid "$o")]"
+    fi
+    tmux kill-server 2>/dev/null
+
+    # --- 14: proxy, no tmux (pty) + speed check -------------------------------
+    python3 - "$dir" "$PROXY" <<'PY' && ok "proxy, pty: codex and shell exited fast" || bad "proxy, pty: failed or too slow"
+import fcntl, os, pty, select, struct, sys, termios, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.chdir(sys.argv[1])
+    for v in ('TMUX', 'TMUX_PANE', 'CLAUDECODE', 'CODEX_HOME'): os.environ.pop(v, None)
+    os.environ['TERM'] = 'xterm-256color'
+    os.execvp('zsh', ['zsh', '-f', '-i'])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 100, 0, 0))
+def stop(rc):
+    os.close(fd)
+    try: os.kill(pid, 9)
+    except OSError: pass
+    sys.exit(rc)
+def drain(t, until=None):
+    end, buf = time.time() + t, b""
+    while time.time() < end:
+        if select.select([fd], [], [], 0.05)[0]:
+            try: chunk = os.read(fd, 65536)
+            except OSError: break
+            if not chunk: break
+            buf += chunk
+            if until and until in buf: time.sleep(0.5); break
+    return buf
+drain(1)
+os.write(fd, sys.argv[2].encode() + b'\r')
+if b'Ask Codex' not in drain(20, b'Ask Codex'):
+    print("      (no composer)"); stop(2)
+os.write(fd, b'q'); drain(0.2)
+t0 = time.monotonic()
+os.write(fd, b'\r')
+while time.monotonic() - t0 < 5:
+    if os.waitpid(pid, os.WNOHANG)[0]:
+        ms = (time.monotonic() - t0) * 1000
+        print(f"      (proxy pty exit: {ms:.1f}ms)")
+        stop(0 if ms < 500 else 1)
+    if select.select([fd], [], [], 0.005)[0]:
+        try: os.read(fd, 65536)
+        except OSError: pass
+stop(1)
+PY
+
+    # --- 15: proxy, d-detach + follow-up q ------------------------------------
+    new "$s" "$dir" "$PROXY"
+    ( submit "$s" d ) &
+    rc=$(attach "$s"); wait
+    if [ "$rc" = 0 ] && tmux has-session -t "$s" 2>/dev/null && [ -n "$(tui_pid "$s")" ]; then
+      ok "proxy, d-detach: client detached, codex still running"
+    else
+      bad "proxy, d-detach: client rc=$rc (want 0), codex pid=[$(tui_pid "$s" 2>/dev/null)]"
+    fi
+    submit "$s" q
+    gone "$s" && ok "proxy, q after d-detach: session cleanly closed" || { bad "proxy, q after d-detach: survived"; tmux kill-session -t "$s"; }
+    tmux kill-server 2>/dev/null
+
+    # --- 16: proxy, zero-downtime SIGUSR1 upgrade -----------------------------
+    new "$o" "$dir" "$PROXY"; ready "$o"
+    old_ppid=$(awk -F= '$1=="pid"{print $2}' "$fh/.codex/app-server-control/fast-proxy.state" 2>/dev/null)
+    kill -USR1 "$old_ppid" 2>/dev/null
+    for _ in $(seq 50); do [ ! -e "$psock" ] && break; sleep 0.02; done
+    psock2=$(env -u CODEX_HOME HOME="$fh" python3 "$hooks/codex-fast-proxy.py" --ensure --codex-bin "$CX")
+    new_ppid=$(awk -F= '$1=="pid"{print $2}' "$fh/.codex/app-server-control/fast-proxy.state" 2>/dev/null)
+    new "$s" "$dir" "$PROXY"; ready "$s"
+    if [ -n "$old_ppid" ] && [ -n "$new_ppid" ] && [ "$old_ppid" != "$new_ppid" ] && [ -n "$(tui_pid "$o")" ] && [ -n "$(tui_pid "$s")" ]; then
+      submit "$o" q
+      submit "$s" q
+      if gone "$o" && gone "$s"; then
+        ok "proxy, zero-downtime upgrade: old ($old_ppid) and new ($new_ppid) both closed cleanly"
+      else
+        bad "proxy, zero-downtime upgrade: o/s did not close"
+      fi
+    else
+      bad "proxy, zero-downtime upgrade: old=[$old_ppid] new=[$new_ppid] o_tui=[$(tui_pid "$o")] s_tui=[$(tui_pid "$s")]"
+    fi
+    tmux kill-server 2>/dev/null
+  fi
 fi
 
 exit $fail

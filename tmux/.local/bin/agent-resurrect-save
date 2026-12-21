@@ -104,6 +104,10 @@ CODEX_VAL_FLAGS = {
     "-c",
     "--config",
 }
+CODEX_DROP_VAL_FLAGS = {
+    "--remote",
+    "--remote-auth-token-env",
+}
 CODEX_NON_INTERACTIVE = {
     "app-server", "exec", "e", "review", "mcp", "queue", "login", "logout",
     "cloud", "debug", "sandbox", "doctor", "update", "features", "completion",
@@ -293,6 +297,8 @@ def _sanitize_codex(argv: list[str], tid: str) -> tuple[list[str], str]:
         elif any(a.startswith(f + "=") for f in CODEX_VAL_FLAGS if f.startswith("--")):
             flags.append(_clean_arg(a))
             i += 1
+        elif a in CODEX_DROP_VAL_FLAGS and i + 1 < len(argv):
+            i += 2
         elif a.startswith("-"):
             i += 1
         else:

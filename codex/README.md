@@ -24,6 +24,13 @@ once to trust the new hook.
   or `/detach` detaches an interactive Codex TUI immediately without calling the
   model (tmux `detach-client` on cumin; `kitty-bg push` in local bare kitty on
   lavender).
+- `.codex/hooks/codex-fast-proxy.py`: local Unix-socket WebSocket proxy between interactive
+  Codex TUIs (`codex --remote=unix://...`) and the managed daemon. Intercepts bare `q` and
+  `d`/`detach`/`/detach` ~2 ms after Enter — before Codex's 0.4–1.5 s `step_preparation` and
+  before `UserPromptSubmit` hooks — and identifies the exact TUI via `SO_PEERCRED` (no
+  two-window ambiguity). Auto-started on demand by `function codex` (`zsh/.config/zsh/60-claude.zsh`)
+  and `codex-resurrect` (`tmux/.local/bin/agent-resurrect`), with zero-downtime `SIGUSR1` handoff
+  on updates. Set `CODEX_FAST_PROXY=0` to disable.
 - `.codex/hooks/tui-find.sh`: sourced by both hooks; finds the TUI a prompt was typed into (next section).
 - `.codex/hooks/register-hooks.sh`: merges `q-quit.sh` and `d-detach.sh` into
   `~/.codex/hooks.json` idempotently with `jq`.
@@ -42,10 +49,11 @@ Codex runs a hook in one of two places, and the hooks have to cope with both:
   daemon, and nothing in the hook's input says which client sent the prompt. Until 20 Dec 2026 the hooks
   only walked up `/proc`, found no TUI, and let `q` through to the model.
 
-Under the daemon `tui-find.sh` works it out in two steps:
+Under the daemon `tui-find.sh` works it out in two steps (used when `codex` connects directly to the
+daemon without `codex-fast-proxy.py`, e.g. `command codex` or `CODEX_FAST_PROXY=0`):
 
-1. `ss -xp` lists unix sockets with their owners; the processes on the other end of the daemon's sockets
-   are its clients. That excludes embedded TUIs and those of another `CODEX_HOME` exactly.
+1. `ss -xH` (without `-p`, ~4 ms) paired with `/proc/<server>/fd` and only `codex` processes' `/proc/<pid>/fd`
+   finds the daemon's clients. That excludes embedded TUIs and those of another `CODEX_HOME` exactly.
 2. The prompt was typed a moment ago, so the right TUI has just read from its pty, and the kernel records
    that as the pty's access time (the number `w` shows as idle time), in 8 s steps. A client whose pty was
    read in the current or previous step is "fresh". One fresh client: that is the window. Several (you used

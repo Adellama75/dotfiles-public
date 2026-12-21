@@ -158,11 +158,61 @@ function codex {
   done
   rest=("${(@)argv[i,-1]}")
 
+  # Fast-path proxy for instant `q` quit and `d` detach under the shared daemon:
+  # intercepts bare q/d at the daemon unix socket (~2 ms after Enter, skipping Codex's
+  # 0.4-1.5 s step_preparation before UserPromptSubmit). Falls back silently to direct
+  # codex + hooks if unavailable.
+  local -a remote=()
+  if [[ ${CODEX_FAST_PROXY:-1} != 0 && -t 0 && -t 1 && $mode != print ]]; then
+    local want_proxy=1 f
+    for f in "${out[@]}"; do
+      case $f in
+        --no-daemon|--remote|--remote=*|--dangerously-bypass-hook-trust|-h|--help|-V|--version)
+          want_proxy=0; break ;;
+      esac
+    done
+    if (( want_proxy )) && [[ -z $mode ]] && (( ${#rest} )); then
+      case ${rest[1]} in
+        exec|e|review|mcp|plugin|queue|login|logout|cloud|debug|sandbox|doctor|update|features|\
+        completion|app-server|exec-server|remote-control|apply|a|archive|delete|unarchive|\
+        migrate-rollouts|migrate-nfs-db|help)
+          want_proxy=0 ;;
+      esac
+    fi
+    if (( want_proxy )); then
+      for f in "${rest[@]}"; do
+        [[ $f == -- ]] && break
+        case $f in
+          --no-daemon|--remote|--remote=*|--dangerously-bypass-hook-trust|-h|--help|-V|--version)
+            want_proxy=0; break ;;
+        esac
+      done
+    fi
+    if (( want_proxy )); then
+      local ch=${CODEX_HOME:-$HOME/.codex}
+      local pscript=$HOME/.codex/hooks/codex-fast-proxy.py
+      local pstate=$ch/app-server-control/fast-proxy.state
+      local ppid= psock= k v
+      if [[ -r $pstate && -r $pscript && ! $pscript -nt $pstate ]]; then
+        while IFS='=' read -r k v; do
+          case $k in pid) ppid=$v ;; sock) psock=$v ;; esac
+        done < "$pstate"
+        if [[ -n $ppid && -S $psock ]] && kill -0 "$ppid" 2>/dev/null; then
+          remote=("--remote=unix://$psock")
+        fi
+      fi
+      if (( ! ${#remote} )) && [[ -r $pscript ]]; then
+        psock=$(python3 "$pscript" --ensure 2>/dev/null)
+        [[ -n $psock && -S $psock ]] && remote=("--remote=unix://$psock")
+      fi
+    fi
+  fi
+
   case $mode in
-    continue) command codex $sub --last "${out[@]}" "${rest[@]}" ;;
-    resume)   command codex $sub ${id:+"$id"} "${out[@]}" "${rest[@]}" ;;
+    continue) command codex "${remote[@]}" $sub --last "${out[@]}" "${rest[@]}" ;;
+    resume)   command codex "${remote[@]}" $sub ${id:+"$id"} "${out[@]}" "${rest[@]}" ;;
     print)    command codex exec "${out[@]}" "${rest[@]}" ;;
-    *)        command codex "${out[@]}" "${rest[@]}" ;;
+    *)        command codex "${remote[@]}" "${out[@]}" "${rest[@]}" ;;
   esac
 }
 
