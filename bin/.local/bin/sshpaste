@@ -80,7 +80,7 @@ def host_of(argv):
     if base == "kitten":
         if len(argv) < 2 or argv[1] != "ssh": return None
         i = 2
-    elif base != "ssh": return None
+    elif base not in ("ssh", "typeahead"): return None
     while i < len(argv):
         a = argv[i]
         if a == "--": return argv[i+1] if i+1 < len(argv) else None

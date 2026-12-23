@@ -33,13 +33,26 @@ sid=$(new_session) || { echo "⚠  $host unreachable." >&2; exit 1; }
 
 abort=; trap 'abort=1' INT
 wait=0
+use_ta=
+[ -x "$HOME/.local/bin/typeahead" ] && [ "${CUMIN_NO_TYPEAHEAD:-0}" != 1 ] && use_ta=1
 while :; do
     t0=$(date +%s)
-    "${SSH[@]}" -t "$host" "tmux-sticky-attach '$id' '$sid'"
+    if [ -n "$use_ta" ]; then
+        "$HOME/.local/bin/typeahead" "$host" "tmux-sticky-attach '$id' '$sid'"
+    else
+        "${SSH[@]}" -t "$host" "tmux-sticky-attach '$id' '$sid'"
+    fi
     rc=$?
     [ $(( $(date +%s) - t0 )) -gt 30 ] && wait=0       # was connected a while: fresh backoff
     [ -n "$abort" ] && { echo; echo "gave up reconnecting." >&2; break; }
     case $rc in
+        254|2)                                        # typeahead couldn't log in / bad args: fall back to plain ssh
+            if [ -n "$use_ta" ]; then
+                echo "typeahead unavailable (rc $rc) — falling back to plain ssh." >&2
+                use_ta=
+                continue
+            fi
+            break ;;
         255)                                          # connection lost
             fix_terminal
             [ "$wait" -eq 0 ] && echo "⚠  lost $host — reconnecting to the same session (Ctrl-C: give up)…" >&2

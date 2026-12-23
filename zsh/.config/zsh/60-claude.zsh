@@ -3,6 +3,8 @@
 # flag does nothing and COLORTERM=truecolor (05-colorterm.zsh, and tmux's global env) is what counts
 # (tested 2.1.354, 21 Dec 2026). Kept in case an older build runs.
 export CLAUDE_CODE_TMUX_TRUECOLOR=1
+# Keep Claude Code's native terminal cursor visible so ssh typeahead can predict keystrokes.
+export CLAUDE_CODE_NATIVE_CURSOR=1
 
 # --- AI CLIs ---
 # cc = claude. Only shadows the C compiler at the interactive prompt: aliases

@@ -30,7 +30,7 @@ for ow in data:
                 is_proxy = base == "tmux-scroll-proxy" or (
                     base.startswith("python") and len(cmd) > 1 and os.path.basename(cmd[1]) == "tmux-scroll-proxy"
                 )
-                if base == "ssh" or is_proxy or (base == "kitten" and len(cmd) > 1 and cmd[1] == "ssh"):
+                if base in ("ssh", "typeahead") or is_proxy or (base == "kitten" and len(cmd) > 1 and cmd[1] == "ssh"):
                     print("pass")
                     sys.exit(0)
             print(f"overlay {ow_id}")

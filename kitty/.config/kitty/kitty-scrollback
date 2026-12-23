@@ -41,7 +41,7 @@ def parse_ssh_cmdline(argv: list[str]) -> dict[str, str] | None:
         if not argv:
             return None
         base = os.path.basename(argv[0])
-    if base == "ssh":
+    if base in ("ssh", "typeahead"):
         i = 1
     elif base == "kitten" and len(argv) >= 2 and argv[1] == "ssh":
         i = 2
