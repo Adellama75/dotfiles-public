@@ -1,7 +1,7 @@
 {
   "name": "todo",
-  "version": "1.0.0",
-  "description": "/todo: this session's steps in a side pane, kept by Claude in ~/.cache/todo/<session id>.md; done steps fold to one line when the list would scroll; /todo 3 ticks a step, /todo <what for> writes the list, /todo off closes it",
+  "version": "1.1.0",
+  "description": "/todo: this session's steps (or a pinned persistent file like ~/dev/logs/td.md) in a side pane; /todo daily pins td.md, /todo @path pins a file, /todo local unpins, /todo later toggles Later, /todo 3 ticks, /todo off closes; carries across handovers via TODO_FILE",
   "author": { "name": "ada" },
   "types": "./types/index.d.ts"
 }

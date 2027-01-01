@@ -1,14 +1,16 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-// /todo: this session's steps in a side pane. The list is a markdown file
-// Claude keeps (~/.cache/todo/<session id>.md); the pane rereads it every second.
+// /todo: this session's steps (or a pinned persistent list like ~/dev/logs/td.md) in a side pane.
+// Default per-session path: ~/.cache/todo/<session id>.md.
+// Pinned/handed-over path: ~/.cache/todo/.links/<session id> (or initial TODO_FILE env var).
 // After an edit: bump the version in plugin.json and run `claude plugin update todo@ada-mods`.
 
 const PANE = 'todo'
 // 46 columns asked for beside the chat; a width dragged to wins.
 const OPEN = { id: PANE, title: 'TODO', columns: 46 }
 const text = atom({ plugin: 'todo', key: 'text' } as const, '', { shape: 'text-1' })
+const label = atom({ plugin: 'todo', key: 'label' } as const, '', { shape: 'text-1' })
 
 // Palette matching kitty's Catppuccin Mocha theme (#151520 background).
 const BG = '#151520'
@@ -51,6 +53,14 @@ const FORMAT =
   'She sees the file in a side pane within a second and can tick a step herself with /todo 3: do not repeat the ' +
   'list or routine ticks in a reply, and name a step by its words, not only its id.'
 
+const PERSISTENT_FORMAT = FORMAT.replace(
+  "Only this session's job goes on the list: nothing pulled in from other task lists (e.g. td.md), and things for another time go under " +
+    '`## Later`, which the pane leaves out of the count. Build it from any plan that already exists in this session ' +
+    "and keep that plan's ids. ",
+  'This is a persistent todo list shared across sessions — keep existing items, sections, and ids ' +
+    '(never wipe unrelated tasks), and put things for another time under `## Later`, which the pane leaves out of the count. ',
+)
+
 // [ ] open, [~] being done now, [x] done
 const TASK = /^([ \t]*)- \[([ xX~])\]\s*([A-Za-z]{1,2}\d+)?\s*(.*?)\r?$/
 const IDS = /^[a-z]{0,2}\d+$/i
@@ -64,6 +74,8 @@ const STRIP_PEER = /^(?:neon|gemini|agy|partner):\s*/i
 
 // A first line "mode: pick" makes it a list to pick from (study): no bar, and only [~] items get the dot.
 const PICK = /^mode:\s*pick\s*$/i
+// A line "hide: later" hides the "## Later" section in the pane while keeping it in the file.
+const HIDE_LATER = /^hide:\s*later\s*$/i
 // Steps under "## Later" are not this session's job: shown, not counted.
 const LATER = /^later\b/i
 
@@ -108,7 +120,7 @@ export function ranges(ids: string[]) {
 }
 
 export function parse(raw: string): Item[] {
-  return raw.split(/\r?\n/).filter(l => l.trim() !== '' && !PICK.test(l.trim())).map(l => {
+  return raw.split(/\r?\n/).filter(l => l.trim() !== '' && !PICK.test(l.trim()) && !HIDE_LATER.test(l.trim())).map(l => {
     if (l.startsWith('#')) return { kind: 'head', id: '', body: l.replace(/^#+\s*/, ''), depth: 0, ids: [] }
     const m = l.match(TASK)
     if (!m) return { kind: 'note', id: '', body: l.trim().replace(/^-\s*/, ''), depth: 0, ids: [] }
@@ -198,8 +210,12 @@ function height(secs: Section[], cols: number) {
 
 // The list as text for Claude, its done steps folded as the pane folds them.
 export function foldText(raw: string) {
-  const isPick = raw.split(/\r?\n/).some(l => PICK.test(l.trim()))
-  const out: string[] = isPick ? ['mode: pick'] : []
+  const lines = raw.split(/\r?\n/)
+  const isPick = lines.some(l => PICK.test(l.trim()))
+  const hideLater = lines.some(l => HIDE_LATER.test(l.trim()))
+  const out: string[] = []
+  if (isPick) out.push('mode: pick')
+  if (hideLater) out.push('hide: later')
   for (const s of fold(sections(parse(raw)))) {
     if (s.head !== '') out.push(`## ${s.head}`)
     for (const i of s.items) {
@@ -241,10 +257,125 @@ function bar(done: number, total: number) {
   return '▰'.repeat(full) + '▱'.repeat(n - full)
 }
 
-async function file($: EngineInterface) {
+function normPath(p: string) {
+  const parts = p.replace(/\\/g, '/').split('/')
+  const abs = p.startsWith('/')
+  const out: string[] = []
+  for (const part of parts) {
+    if (!part || part === '.') continue
+    if (part === '..') {
+      if (out.length > 0 && out[out.length - 1] !== '..') out.pop()
+      else if (!abs) out.push('..')
+    } else {
+      out.push(part)
+    }
+  }
+  return (abs ? '/' : '') + out.join('/')
+}
+
+function basename(p: string) {
+  const n = normPath(p)
+  const i = n.lastIndexOf('/')
+  return i === -1 ? n : n.slice(i + 1)
+}
+
+export function isSessionFile(p: string, base: string) {
+  const n = normPath(p)
+  const b = normPath(base)
+  return n.startsWith(`${b}/`) && !n.slice(b.length + 1).includes('/') && n.endsWith('.md')
+}
+
+export function resolveTargetPath(raw: string, home: string | undefined, cwd: string) {
+  let p = raw.trim()
+  if (p === '~' && home) p = home
+  else if (p.startsWith('~/') && home) p = `${home}/${p.slice(2)}`
+  else if (!p.startsWith('/')) p = `${cwd}/${p}`
+  return normPath(p)
+}
+
+export function parsePinCommand(
+  arg: string,
+  home: string | undefined,
+  cwd: string,
+): { action: 'pin'; path: string; rest: string } | { action: 'unpin'; rest: string } | null {
+  const s = arg.trim()
+  if (!s) return null
+  const low = s.toLowerCase()
+  const daily = home ? `${home}/dev/logs/td.md` : 'dev/logs/td.md'
+  if (low === 'daily' || low === 'td') return { action: 'pin', path: daily, rest: '' }
+  if (low === 'local' || low === 'unpin') return { action: 'unpin', rest: '' }
+  if (s.startsWith('@') && s.length > 1) {
+    const m = s.slice(1).match(/^(\S+)(?:\s+([\s\S]*))?$/)
+    if (!m) return null
+    const rawP = m[1]!
+    const rest = (m[2] ?? '').trim()
+    if (rawP.toLowerCase() === 'daily' || rawP.toLowerCase() === 'td') return { action: 'pin', path: daily, rest }
+    return { action: 'pin', path: resolveTargetPath(rawP, home, cwd), rest }
+  }
+  const mUse = s.match(/^use\s+(\S+)(?:\s+([\s\S]*))?$/i)
+  if (mUse) {
+    const rawP = mUse[1]!
+    const rest = (mUse[2] ?? '').trim()
+    if (rawP.toLowerCase() === 'daily' || rawP.toLowerCase() === 'td') return { action: 'pin', path: daily, rest }
+    if (rawP.toLowerCase() === 'local' || rawP.toLowerCase() === 'session') return { action: 'unpin', rest }
+    return { action: 'pin', path: resolveTargetPath(rawP, home, cwd), rest }
+  }
+  return null
+}
+
+async function pathsOf($: EngineInterface) {
   const home = await $.env.get('HOME').catch(() => undefined)
   const base = home ? `${home}/.cache/todo` : '.cache/todo'
-  return `${base}/${await $.session.id()}.md`
+  return { home, base }
+}
+
+async function linkPath($: EngineInterface, sid?: string) {
+  const { base } = await pathsOf($)
+  return `${base}/.links/${sid ?? (await $.session.id())}`
+}
+
+async function readLink($: EngineInterface, sid?: string): Promise<{ exists: boolean; target?: string }> {
+  const lp = await linkPath($, sid)
+  if (!(await $.fs.exists(lp))) return { exists: false }
+  const raw = await $.fs.read(lp).catch(() => '')
+  const first = raw.split(/\r?\n/).map(l => l.trim()).find(Boolean)
+  return { exists: true, target: first || undefined }
+}
+
+async function writeLink($: EngineInterface, target: string | null, sid?: string) {
+  const lp = await linkPath($, sid)
+  await $.fs.write(lp, target ? `${target}\n` : '')
+}
+
+// Track whether a non-persistent handed-over TODO_FILE has already been bound in this process.
+let handoffConsumedBy = ''
+
+async function ensureEnvLink($: EngineInterface, sid: string) {
+  const cur = await readLink($, sid)
+  if (cur.exists) return
+  const envTodo = (await $.env.get('TODO_FILE').catch(() => undefined))?.trim()
+  if (!envTodo) return
+  const { home, base } = await pathsOf($)
+  const cwd = await $.session.cwd().catch(() => home ?? '.')
+  const resolved = resolveTargetPath(envTodo, home, cwd)
+  if (!isSessionFile(resolved, base)) {
+    await writeLink($, resolved, sid)
+    return
+  }
+  if (!handoffConsumedBy || handoffConsumedBy === sid) {
+    handoffConsumedBy = sid
+    await writeLink($, resolved, sid)
+  }
+}
+
+async function resolveFile($: EngineInterface) {
+  const sid = await $.session.id()
+  const { base } = await pathsOf($)
+  await ensureEnvLink($, sid)
+  const { target } = await readLink($, sid)
+  const path = target ?? `${base}/${sid}.md`
+  const pinned = !isSessionFile(path, base)
+  return { path, pinned, name: basename(path) }
 }
 
 const quiet = (t: string, context?: string[]) => ({ text: t, isTextDisplayOnly: true as const, ...(context ? { context } : {}) })
@@ -255,6 +386,7 @@ let mine = true
 let pending = ''
 // What Claude was last told with one of her prompts: the list's mtime, and which session has had the rules.
 let told = -1
+let toldPath = ''
 let rulesFor = ''
 
 export const register: Register = on => {
@@ -262,8 +394,8 @@ export const register: Register = on => {
     try {
       await $.command.register({
         name: 'todo',
-        description: "This session's steps in a side pane",
-        argumentHint: '[what for | ids to tick | off]',
+        description: "This session's steps (or a pinned persistent file like td.md) in a side pane",
+        argumentHint: '[daily|td|@path|local|later|what for|ids to tick|off]',
         immediate: true,
       })
     } catch {
@@ -272,6 +404,7 @@ export const register: Register = on => {
     }
 
     let seen = -1
+    let seenPath = ''
     let shown = false
     $.clock.every(1000, async () => {
       if (pending) {
@@ -280,22 +413,27 @@ export const register: Register = on => {
         void $.prompt.submit({ text: ask }).catch(() => {})
       }
       try {
-        const { mtimeMs } = await $.fs.stat(await file($))
-        if (mtimeMs === seen) return
+        const { path: f, pinned, name } = await resolveFile($)
+        const { mtimeMs } = await $.fs.stat(f)
+        if (mtimeMs === seen && f === seenPath) return
         seen = mtimeMs
-        const body = await $.fs.read(await file($))
+        seenPath = f
+        const body = await $.fs.read(f)
         await update($, text, () => body)
-        // A list from before a restart, or the first one Claude wrote: show it once.
+        await update($, label, () => (pinned ? name : ''))
+        // A list from before a restart, a handover, or the first one Claude wrote: show it once.
         if (!shown) {
           shown = true
-          void $.ui.open(OPEN).catch(() => {})
+          void $.ui.open({ ...OPEN, title: pinned ? `TODO · ${name}` : 'TODO' }).catch(() => {})
         }
       } catch {
         // No list (yet, or a /clear started a new session): empty pane.
-        if (seen === -1) return
+        if (seen === -1 && seenPath === '') return
         seen = -1
+        seenPath = ''
         shown = false
         await update($, text, () => '')
+        await update($, label, () => '')
       }
     })
 
@@ -304,12 +442,58 @@ export const register: Register = on => {
 
   on('command.run', { command: 'todo' }, async ($, e, next) => {
     if (!mine) return next(e)
-    const f = await file($)
-    const arg = e.args.trim()
+    let arg = e.args.trim()
     if (arg === 'off' || arg === 'close') {
       await $.ui.close({ id: PANE })
       return quiet('todo pane closed')
     }
+
+    const sid = await $.session.id()
+    const { home } = await pathsOf($)
+    const cwd = await $.session.cwd().catch(() => home ?? '.')
+
+    if (arg.toLowerCase() === 'later') {
+      const { path: f } = await resolveFile($)
+      if (!(await $.fs.exists(f))) return quiet('todo: no list yet')
+      const before = await $.fs.read(f)
+      const lines = before.split(/\r?\n/)
+      const hasHide = lines.some(l => HIDE_LATER.test(l.trim()))
+      if (hasHide) {
+        const kept = lines.filter(l => !HIDE_LATER.test(l.trim()))
+        while (kept.length > 0 && kept[0]!.trim() === '') kept.shift()
+        await $.fs.write(f, kept.length > 0 ? `${kept.join('\n')}\n` : '')
+        return quiet('todo: showing Later')
+      }
+      await $.fs.write(f, `hide: later\n\n${before.replace(/^\n+/, '')}`)
+      return quiet('todo: hiding Later')
+    }
+
+    const pinCmd = parsePinCommand(arg, home, cwd)
+    if (pinCmd) {
+      if (pinCmd.action === 'unpin') {
+        await writeLink($, null, sid)
+        told = -1
+        toldPath = ''
+        rulesFor = ''
+        await update($, label, () => '')
+        if (!pinCmd.rest) return quiet('todo: switched to session list')
+        arg = pinCmd.rest
+      } else {
+        await writeLink($, pinCmd.path, sid)
+        told = -1
+        toldPath = ''
+        rulesFor = ''
+        const name = basename(pinCmd.path)
+        await update($, label, () => name)
+        await $.ui.open({ ...OPEN, title: `TODO · ${name}` })
+        const hasPinned = (await $.fs.exists(pinCmd.path)) && (await $.fs.read(pinCmd.path)).trim() !== ''
+        if (hasPinned && !pinCmd.rest) return quiet(`todo: pinned to ${name}`)
+        arg = pinCmd.rest
+      }
+    }
+
+    const { path: f, pinned, name } = await resolveFile($)
+    const fmt = pinned ? PERSISTENT_FORMAT : FORMAT
 
     // An empty file is no list.
     const has = (await $.fs.exists(f)) && (await $.fs.read(f)).trim() !== ''
@@ -327,20 +511,21 @@ export const register: Register = on => {
       return quiet(said.join(', '), [`She changed the todo list herself with /todo ${arg}: ${said.join(', ')}.`])
     }
 
-    await $.ui.open(OPEN)
-    if (has && !arg) return quiet('todo pane open')
+    await $.ui.open({ ...OPEN, title: pinned ? `TODO · ${name}` : 'TODO' })
+    if (has && !arg) return quiet(pinned ? `todo pane open (${name})` : 'todo pane open')
 
+    const listDesc = pinned ? `the persistent todo list in ${f}` : `this session's todo list in ${f}`
     const ask =
-      `She typed /todo${arg ? ` ${arg}` : ''}: ${has ? 'rewrite' : 'write'} this session's todo list in ${f}` +
+      `She typed /todo${arg ? ` ${arg}` : ''}: ${has && pinned ? 'update' : has ? 'rewrite' : 'write'} ${listDesc}` +
       (arg ? `, for: ${arg}. ` : ', from what this session is for and what is left of it. ') +
-      (has ? 'Keep the steps already done and their ids. ' : '') +
-      FORMAT +
+      (has ? 'Keep existing steps, done steps, and their ids. ' : '') +
+      fmt +
       ' Then say in one line that it is up; do not repeat the list in the reply.'
     // As her own /todo when the engine takes it from here; if it refuses, the timer sends it once this hook is done.
     $.prompt.submit({ text: ask, consent: 'Typed /todo' }).catch(() => {
       pending = ask
     })
-    return quiet(has ? 'todo: rewriting the list' : 'todo: writing the list')
+    return quiet(has ? 'todo: updating the list' : 'todo: writing the list')
   })
 
   // The list as it stands rides along with her prompt whenever it changed since Claude was last told, so Claude
@@ -348,20 +533,25 @@ export const register: Register = on => {
   // The rules go with it once per session, and again after the mod reloads.
   on('prompt.submit', async ($, e, next) => {
     if (!mine || e.command || e.isMeta) return next(e)
-    const f = await file($)
+    const { path: f, pinned } = await resolveFile($)
     const st = await $.fs.stat(f).catch(() => undefined)
-    if (!st || st.mtimeMs === told) return next(e)
+    if (!st || (st.mtimeMs === told && f === toldPath)) return next(e)
     const raw = await $.fs.read(f).catch(() => '')
     if (raw.trim() === '') return next(e)
     told = st.mtimeMs
+    toldPath = f
     const id = await $.session.id()
-    const rules = rulesFor === id ? 'Keep it current.' : FORMAT
-    rulesFor = id
+    const key = `${id}:${f}`
+    const rules = rulesFor === key ? 'Keep it current.' : pinned ? PERSISTENT_FORMAT : FORMAT
+    rulesFor = key
     // A longer list goes with its done steps folded to one line, a very long one as its open steps only.
     const open = parse(raw).filter(i => i.kind === 'todo' || i.kind === 'doing').map(i => `${i.id} ${i.kind === 'doing' ? '(doing) ' : ''}${i.body}`.trim())
     const folded = raw.length <= 1500 ? raw.trimEnd() : foldText(raw)
     const body = folded.length <= 2500 ? folded : `open steps: ${open.slice(0, 15).join('; ')}${open.length > 15 ? `; and ${open.length - 15} more` : ''}`
-    const block = `This session's todo list as it stands now (${f}), the one she sees in the side pane:\n${body}\n${rules}`
+    const header = pinned
+      ? `This session is pinned to persistent todo list (${f}), the one she sees in the side pane:`
+      : `This session's todo list as it stands now (${f}), the one she sees in the side pane:`
+    const block = `${header}\n${body}\n${rules}`
     return next({ ...e, context: [...(e.context ?? []), block] })
   }).catch(($, e, next) => next(e))
 
@@ -369,12 +559,16 @@ export const register: Register = on => {
   on('prompt.compose', async ($, e, next) => {
     const r = await next(e)
     if (!mine) return r
-    const f = await file($)
+    const { path: f, pinned } = await resolveFile($)
     if (!(await $.fs.exists(f))) return r
+    const fmt = pinned ? PERSISTENT_FORMAT : FORMAT
+    const desc = pinned
+      ? `This session is pinned to a persistent todo list she watches in a side pane: ${f}.`
+      : `This session has a todo list she watches in a side pane: ${f}.`
     return {
       sections: [
         ...r.sections,
-        { id: 'todo:list', text: `This session has a todo list she watches in a side pane: ${f}. ${FORMAT}`, scope: 'session' as const },
+        { id: 'todo:list', text: `${desc} ${fmt}`, scope: 'session' as const },
       ],
     }
   })
@@ -382,9 +576,13 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
     const raw = await read($, text)
-    const isPick = raw.split(/\r?\n/).some(l => PICK.test(l.trim()))
+    const lbl = await read($, label)
+    const rawLines = raw.split(/\r?\n/)
+    const isPick = rawLines.some(l => PICK.test(l.trim()))
+    const hideLater = rawLines.some(l => HIDE_LATER.test(l.trim()))
     const items = parse(raw)
-    const secs = sections(items)
+    const allSecs = sections(items)
+    const secs = hideLater ? allSecs.filter(s => !LATER.test(s.head)) : allSecs
     const isTask = (i: Item) => i.kind !== 'head' && i.kind !== 'note'
     // The count and the next mark leave the Later section out.
     const tasks = secs.filter(s => !LATER.test(s.head)).flatMap(s => s.items.filter(isTask))
@@ -400,14 +598,17 @@ export const register: Register = on => {
     const hersNow = isPick ? [] : now.filter(isHers)
     // A finished section draws as one line (below), so it counts as one here too.
     const finished = (s: Section) => s.head !== '' && !LATER.test(s.head) && secs.length > 1 && s.items.some(isTask) && s.items.filter(isTask).every(i => i.kind === 'done')
-    // What is drawn above the list: padding, the bar and its gap, the all-done line, the needs-you lines.
-    const top = 4 + (allDone ? 2 : 0) + (hersNow.length > 0 ? hersNow.length + 1 : !isPick && now.length > 0 ? 2 : 0)
+    // What is drawn above the list: padding, optional filename label, the bar and its gap, the all-done line, the needs-you lines.
+    const top = 4 + (lbl !== '' ? 2 : 0) + (allDone ? 2 : 0) + (hersNow.length > 0 ? hersNow.length + 1 : !isPick && now.length > 0 ? 2 : 0)
     const whole = secs.reduce((a, s) => a + (finished(s) ? 2 : height([s], e.props.bodyColumns)), 0)
     // Done steps that would make her scroll fold to one line, the open ones on top.
     const shown = done > 0 && top + whole > e.props.scroll.bodyRows ? fold(secs) : secs
 
     return (
       <Box flexDirection="column" backgroundColor={BG} width={e.props.bodyColumns} minHeight={e.props.scroll.bodyRows} paddingX={1} paddingY={1}>
+        {lbl !== '' && (
+          <Box marginBottom={1}><Text color={DIM} backgroundColor={BG}>{lbl}</Text></Box>
+        )}
         {isPick ? (
           <Box marginBottom={1}>
             <Text color={done > 0 ? DONE : ID} backgroundColor={BG}>{done > 0 ? `${done} done` : 'pick any'}</Text>

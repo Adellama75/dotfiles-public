@@ -1,16 +1,20 @@
 ---
 name: todo
-description: This session's steps in a live side pane (~/.cache/todo/<conversationId>.md). Use when Ada types "/todo [what for | ids to tick | off]" or asks to open/update the session todo pane.
+description: This session's steps (or a pinned persistent list like ~/dev/logs/td.md) in a live side pane. Use when Ada types "/todo [daily|td|@path|local|what for|ids to tick|off]" or asks to open/update the todo pane.
 ---
 
-# /todo — session steps in a side pane
+# /todo — live checklist in a side pane
 
-Each session keeps its own markdown checklist at `~/.cache/todo/<conversationId>.md` (use the exact path provided by the `agy-todo` hook or your current `Conversation ID`). A live side pane beside `agy` rereads the file automatically, shows progress and `needs you:` highlights, and auto-folds finished steps when the list would scroll.
+By default, each session keeps its own markdown checklist at `~/.cache/todo/<conversationId>.md` (use the exact path provided by the `agy-todo` hook or your current `Conversation ID`). A session can also pin a persistent markdown file (such as `~/dev/logs/td.md`) via `~/.cache/todo/.links/<conversationId>`. A live side pane beside `agy` rereads the active file automatically, shows progress and `needs you:` highlights, and auto-folds finished steps when the list would scroll.
 
 ## Commands (handled automatically by the hook)
 - `/todo` — opens the side pane (and writes a list if none exists yet)
-- `/todo <what for>` — opens the side pane and writes/rewrites the list for that goal
+- `/todo daily` or `/todo td` — pins the side pane to `~/dev/logs/td.md` (persistent across `/new`, `/claude`, and `/gemini` handovers)
+- `/todo @<path>` or `/todo use <path>` — pins the side pane to any markdown file (persistent across handovers)
+- `/todo local` (or `/todo unpin`) — detaches back to this session's own `~/.cache/todo/<conversationId>.md`
+- `/todo <what for>` — opens the side pane and writes/rewrites the active list for that goal
 - `/todo 3` / `/todo T3 T5` / `/todo t3 done` — ticks or reopens steps immediately
+- `/todo later` — toggles hiding/showing the `## Later` section (`hide: later`; press `l` in the pane to peek temporarily)
 - `/todo off` / `/todo close` — closes the side pane
 
 ## File format
@@ -24,7 +28,7 @@ Each session keeps its own markdown checklist at `~/.cache/todo/<conversationId>
   - No prefix — this agent's own steps (highlighted blue).
 - Pick-from lists (study, open choices): put `mode: pick` on the first line (~5 small standalone items, no order, no progress bar).
 - Never put times, durations, estimates, or paces on any list.
-- Only this session's job goes on the list (nothing pulled in from `td.md` or other task lists).
+- For session-local lists, only this session's job goes on the list (nothing pulled in from `td.md`). For pinned persistent lists (like `~/dev/logs/td.md`), keep existing items, sections, and IDs across sessions.
 
 ## Keeping it current
 - Mark a step doing (`[~]`) when work starts (several at once when running in parallel; mark a `you:` step `[~]` when it is Ada's turn).

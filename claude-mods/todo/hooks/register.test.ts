@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { expand, foldText, parse, ranges, tick } from './register'
+import { expand, foldText, isSessionFile, parse, parsePinCommand, ranges, resolveTargetPath, tick } from './register'
 
 test('expand and ranges round-trip step id lists', async () => {
   expect(expand('T1-T3, T5, Q2-4')).toEqual(['T1', 'T2', 'T3', 'T5', 'Q2', 'Q3', 'Q4'])
@@ -66,4 +66,46 @@ test('foldText folds done steps and their notes before Later', async () => {
     '## Later',
     '- [ ] T3 Someday',
   ].join('\n'))
+})
+
+test('hide: later is ignored by parse and preserved by foldText', async () => {
+  const raw = [
+    'hide: later',
+    '## Tomorrow',
+    '- [x] T1 Done',
+    '- [ ] T2 Open',
+    '## Later',
+    '- [ ] T3 Hidden',
+  ].join('\n')
+  expect(parse(raw).map(i => [i.kind, i.id])).toEqual([
+    ['head', ''],
+    ['done', 'T1'],
+    ['todo', 'T2'],
+    ['head', ''],
+    ['todo', 'T3'],
+  ])
+  expect(foldText(raw).split('\n')[0]).toEqual('hide: later')
+})
+
+test('parsePinCommand and isSessionFile handle daily, @path, use, local, and prose', async () => {
+  const home = '/home/ada'
+  const cwd = '/home/ada/dev/app'
+  const base = '/home/ada/.cache/todo'
+  expect(parsePinCommand('daily', home, cwd)).toEqual({ action: 'pin', path: '/home/ada/dev/logs/td.md', rest: '' })
+  expect(parsePinCommand('td', home, cwd)).toEqual({ action: 'pin', path: '/home/ada/dev/logs/td.md', rest: '' })
+  expect(parsePinCommand('local', home, cwd)).toEqual({ action: 'unpin', rest: '' })
+  expect(parsePinCommand('@TODO.md add tests', home, cwd)).toEqual({
+    action: 'pin',
+    path: '/home/ada/dev/app/TODO.md',
+    rest: 'add tests',
+  })
+  expect(parsePinCommand('use ~/dev/logs/td.md', home, cwd)).toEqual({
+    action: 'pin',
+    path: '/home/ada/dev/logs/td.md',
+    rest: '',
+  })
+  expect(parsePinCommand('daily standup prep', home, cwd)).toEqual(null)
+  expect(isSessionFile('/home/ada/.cache/todo/abc-123.md', base)).toEqual(true)
+  expect(isSessionFile('/home/ada/dev/logs/td.md', base)).toEqual(false)
+  expect(resolveTargetPath('~/dev/logs/td.md', home, cwd)).toEqual('/home/ada/dev/logs/td.md')
 })

@@ -9,6 +9,8 @@ Subcommands:
   agy-todo watch --file <path> [--parent-pid <pid>] [--session <id>]
   agy-todo open  --session <id> [--agy-pid <pid>]
   agy-todo close --session <id>
+  agy-todo link  --session <id> <target|daily|td|local>
+  agy-todo resolve --session <id>
   agy-todo tick  --file <path> <id>...
   agy-todo fold-text --file <path>
   agy-todo hook                         (reads agy hook JSON from stdin)
@@ -36,6 +38,8 @@ from typing import Any
 TODO_DIR = Path.home() / ".cache" / "todo"
 STATE_DIR = TODO_DIR / ".state"
 PANE_DIR = TODO_DIR / ".panes"
+LINK_DIR = TODO_DIR / ".links"
+DAILY_TODO = Path.home() / "dev" / "logs" / "td.md"
 
 TARGET_COLS = 46
 MIN_CHAT_COLS = 65
@@ -94,6 +98,14 @@ FORMAT = (
     "repeat the list or routine ticks in a reply, and name a step by its words, not only its id."
 )
 
+PERSISTENT_FORMAT = FORMAT.replace(
+    "Only this session's job goes on the list: nothing pulled in from other task lists (e.g. td.md), "
+    "and things for another time go under `## Later`, which the pane leaves out of the count. "
+    "Build it from any plan that already exists in this session and keep that plan's ids. ",
+    "This is a persistent todo list shared across sessions — keep existing items, sections, and ids "
+    "(never wipe unrelated tasks), and put things for another time under `## Later`, which the pane leaves out of the count. ",
+)
+
 TASK_RE = re.compile(r"^([ \t]*)- \[([ xX~])\]\s*([A-Za-z]{1,2}\d+)?\s*(.*?)\r?$")
 IDS_RE = re.compile(r"^[a-z]{0,2}\d+$", re.IGNORECASE)
 IDLIST_RE = re.compile(
@@ -104,6 +116,7 @@ PEER_RE = re.compile(r"^(?:claude|codex|sol|partner):\s*", re.IGNORECASE)
 STRIP_PEER_RE = re.compile(r"^(?:claude|partner):\s*", re.IGNORECASE)
 STRIP_SELF_RE = re.compile(r"^(?:neon|gemini|agy):\s*", re.IGNORECASE)
 PICK_RE = re.compile(r"^mode:\s*pick\s*$", re.IGNORECASE)
+HIDE_LATER_RE = re.compile(r"^hide:\s*later\s*$", re.IGNORECASE)
 LATER_RE = re.compile(r"^later\b", re.IGNORECASE)
 TICK_NOISE_RE = re.compile(r"^(?:done|undo|tick|untick|x)$", re.IGNORECASE)
 TODO_CMD_RE = re.compile(r"^\s*/todo(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
@@ -166,7 +179,7 @@ def ranges(ids: list[str]) -> str:
 def parse(raw: str) -> list[Item]:
     items: list[Item] = []
     for line in re.split(r"\r?\n", raw):
-        if not line.strip() or PICK_RE.match(line.strip()):
+        if not line.strip() or PICK_RE.match(line.strip()) or HIDE_LATER_RE.match(line.strip()):
             continue
         if line.startswith("#"):
             items.append(Item("head", "", re.sub(r"^#+\s*", "", line), 0, []))
@@ -289,7 +302,12 @@ def wrap_text(text: str, width: int) -> list[str]:
 
 def fold_text(raw: str) -> str:
     is_pick = any(PICK_RE.match(l.strip()) for l in re.split(r"\r?\n", raw))
-    out: list[str] = ["mode: pick"] if is_pick else []
+    hide_later = any(HIDE_LATER_RE.match(l.strip()) for l in re.split(r"\r?\n", raw))
+    out: list[str] = []
+    if is_pick:
+        out.append("mode: pick")
+    if hide_later:
+        out.append("hide: later")
     for s in fold(sections(parse(raw))):
         if s.head:
             out.append(f"## {s.head}")
@@ -347,15 +365,19 @@ def _pad_line(ansi_text: str, visible_w: int, total_cols: int) -> str:
     return f"{BG}{ansi_text}{BG}{' ' * rem}{RESET}"
 
 
-def render_lines(raw: str, cols: int, rows: int) -> list[str]:
+def render_lines(raw: str, cols: int, rows: int, label: str = "", show_later: bool = False) -> list[str]:
     """Render the todo pane into exact terminal lines with full-width #151520 background."""
     cols = max(20, cols)
     rows = max(6, rows)
     inner = max(12, cols - 2)  # 1-column padding left & right
 
-    is_pick = any(PICK_RE.match(l.strip()) for l in re.split(r"\r?\n", raw))
+    raw_lines = re.split(r"\r?\n", raw)
+    is_pick = any(PICK_RE.match(l.strip()) for l in raw_lines)
+    hide_later = (not show_later) and any(HIDE_LATER_RE.match(l.strip()) for l in raw_lines)
     items = parse(raw)
     secs = sections(items)
+    if hide_later:
+        secs = [s for s in secs if not LATER_RE.match(s.head)]
     is_task = lambda i: i.kind not in ("head", "note")
     tasks = [i for s in secs if not LATER_RE.match(s.head) for i in s.items if is_task(i)]
     total = sum(weight(i) for i in tasks)
@@ -439,10 +461,21 @@ def render_lines(raw: str, cols: int, rows: int) -> list[str]:
     # Build top header + banners.
     top: list[tuple[str, int]] = []
     # Row 0: title bar (TODO on left, subtle q close on right)
-    title = "TODO"
+    title = f"TODO · {label}" if label else "TODO"
     hint = "q close"
-    gap = max(1, inner - len(title) - len(hint))
-    top.append((f" {ACCENT}{BOLD}{title}{RESET}{BG}{' ' * gap}{DIM}{hint}", 1 + len(title) + gap + len(hint)))
+    max_title = max(4, inner - len(hint) - 1)
+    if display_width(title) > max_title:
+        clipped = ""
+        cw = 0
+        for ch in title:
+            w = char_width(ch)
+            if cw + w + 1 > max_title:
+                break
+            clipped += ch
+            cw += w
+        title = clipped + "…"
+    gap = max(1, inner - display_width(title) - len(hint))
+    top.append((f" {ACCENT}{BOLD}{title}{RESET}{BG}{' ' * gap}{DIM}{hint}", 1 + display_width(title) + gap + len(hint)))
     top.append(("", 0))
 
     if is_pick:
@@ -545,8 +578,86 @@ def read_proc_env(pid: int) -> dict[str, str]:
     return env
 
 
+def link_path(session_id: str) -> Path:
+    return LINK_DIR / session_id
+
+
+def is_session_file(path: Path) -> bool:
+    try:
+        p = path.expanduser().resolve(strict=False)
+        base = TODO_DIR.expanduser().resolve(strict=False)
+        return p.parent == base and p.suffix == ".md"
+    except OSError:
+        return False
+
+
+def read_link(session_id: str) -> tuple[bool, Path | None]:
+    lp = link_path(session_id)
+    if not lp.exists():
+        return False, None
+    try:
+        first = next((ln.strip() for ln in lp.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()), "")
+    except OSError:
+        return True, None
+    if not first:
+        return True, None
+    return True, Path(first).expanduser()
+
+
+def write_link(session_id: str, target: Path | None) -> None:
+    LINK_DIR.mkdir(parents=True, exist_ok=True)
+    lp = link_path(session_id)
+    if target is None:
+        lp.write_text("", encoding="utf-8")
+    else:
+        lp.write_text(f"{target.expanduser().resolve(strict=False)}\n", encoding="utf-8")
+
+
 def todo_file_for(session_id: str) -> Path:
+    _, linked = read_link(session_id)
+    if linked is not None:
+        return linked
     return TODO_DIR / f"{session_id}.md"
+
+
+def is_pinned_session(session_id: str) -> bool:
+    _, linked = read_link(session_id)
+    return linked is not None and not is_session_file(linked)
+
+
+def parse_pin_command(arg: str, base_dir: Path) -> tuple[str, Path | None, str] | None:
+    """Parse /todo daily|td|@path|use <path>|local|unpin. Returns (action, path, rest) or None."""
+    s = arg.strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low in ("daily", "td"):
+        return ("pin", DAILY_TODO, "")
+    if low in ("local", "unpin"):
+        return ("unpin", None, "")
+    if s.startswith("@") and len(s) > 1:
+        parts = s[1:].split(None, 1)
+        raw_p = parts[0].strip()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if raw_p.lower() in ("daily", "td"):
+            return ("pin", DAILY_TODO, rest)
+        p = Path(raw_p).expanduser()
+        if not p.is_absolute():
+            p = base_dir / p
+        return ("pin", p.resolve(strict=False), rest)
+    m_use = re.match(r"^use\s+(\S+)(?:\s+(.*))?$", s, re.IGNORECASE | re.DOTALL)
+    if m_use:
+        raw_p = m_use.group(1).strip()
+        rest = (m_use.group(2) or "").strip()
+        if raw_p.lower() in ("daily", "td"):
+            return ("pin", DAILY_TODO, rest)
+        if raw_p.lower() in ("local", "session"):
+            return ("unpin", None, rest)
+        p = Path(raw_p).expanduser()
+        if not p.is_absolute():
+            p = base_dir / p
+        return ("pin", p.resolve(strict=False), rest)
+    return None
 
 
 def pane_state_path(session_id: str) -> Path:
@@ -598,8 +709,13 @@ def pane_is_alive(info: dict[str, Any]) -> bool:
 def open_pane(session_id: str, agy_pid: int | None = None) -> bool:
     TODO_DIR.mkdir(parents=True, exist_ok=True)
     pstate = pane_state_path(session_id)
+    f = todo_file_for(session_id)
     existing = load_json(pstate)
     if existing and pane_is_alive(existing):
+        if existing.get("file") != str(f) or existing.get("persistent") != (not is_session_file(f)):
+            existing["file"] = str(f)
+            existing["persistent"] = not is_session_file(f)
+            save_json(pstate, existing)
         return True
 
     if agy_pid is None:
@@ -612,7 +728,6 @@ def open_pane(session_id: str, agy_pid: int | None = None) -> bool:
         for k, v in read_proc_env(agy_pid).items():
             env.setdefault(k, v)
 
-    f = todo_file_for(session_id)
     exe = os.path.abspath(sys.argv[0])
     watch_cmd = [exe, "watch", "--file", str(f), "--session", session_id]
     if agy_pid is not None:
@@ -670,6 +785,8 @@ def open_pane(session_id: str, agy_pid: int | None = None) -> bool:
                     "parent_pane": tmux_pane,
                     "tmux": env.get("TMUX"),
                     "agy_pid": agy_pid,
+                    "file": str(f),
+                    "persistent": not is_session_file(f),
                 },
             )
             return True
@@ -774,6 +891,8 @@ def open_pane(session_id: str, agy_pid: int | None = None) -> bool:
                     "parent_window": kitty_win,
                     "kitty_listen_on": kitty_listen,
                     "agy_pid": agy_pid,
+                    "file": str(f),
+                    "persistent": not is_session_file(f),
                 },
             )
             return True
@@ -809,15 +928,18 @@ def close_pane(session_id: str) -> bool:
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
-def _find_agy_pid_for_session(session_id: str) -> int | None:
-    """Find a live interactive agy PID holding presence/<session_id>.lock."""
-    if not session_id:
+def _find_agy_pid_for_session(session_id: str, persistent_file: Path | None = None) -> int | None:
+    """Find a live interactive agy PID holding presence/<session_id>.lock (or, for a
+    persistent todo file after /new + reboot, holding any conversation linked to that file)."""
+    if not session_id and persistent_file is None:
         return None
-    needle = f"/presence/{session_id}.lock"
+    needle = f"/presence/{session_id}.lock" if session_id else ""
+    target_resolved = persistent_file.expanduser().resolve(strict=False) if persistent_file is not None else None
     try:
         entries = os.listdir("/proc")
     except OSError:
         return None
+    fallback_pid: int | None = None
     for name in entries:
         if not name.isdigit():
             continue
@@ -829,18 +951,25 @@ def _find_agy_pid_for_session(session_id: str) -> int | None:
         base = os.path.basename(exe).removesuffix(" (deleted)")
         if not (base == "agy" or re.fullmatch(r"agy\.\d+\.old", base)):
             continue
+        if not is_interactive_agy(pid):
+            continue
         try:
             fds = os.listdir(f"/proc/{pid}/fd")
         except OSError:
             continue
         for fd_name in fds:
             try:
-                if os.readlink(f"/proc/{pid}/fd/{fd_name}").endswith(needle):
-                    if is_interactive_agy(pid):
-                        return pid
+                link_t = os.readlink(f"/proc/{pid}/fd/{fd_name}")
             except OSError:
                 continue
-    return None
+            if needle and link_t.endswith(needle):
+                return pid
+            if target_resolved is not None and "/presence/" in link_t and link_t.endswith(".lock"):
+                cand_sid = Path(link_t).stem
+                _, linked = read_link(cand_sid)
+                if linked is not None and linked.expanduser().resolve(strict=False) == target_resolved:
+                    fallback_pid = pid
+    return fallback_pid
 
 
 def _discover_kitty_socket() -> str:
@@ -886,6 +1015,7 @@ def _register_watch_pane(session_id: str, agy_pid: int | None) -> tuple[str, str
                 capture_output=True,
             )
         subprocess.run(["tmux", "select-pane", "-t", tmux_pane, "-T", "TODO"], capture_output=True)
+        f = todo_file_for(session_id)
         save_json(
             pstate,
             {
@@ -894,6 +1024,8 @@ def _register_watch_pane(session_id: str, agy_pid: int | None) -> tuple[str, str
                 "parent_pane": parent_pane,
                 "tmux": tmux_env,
                 "agy_pid": agy_pid,
+                "file": str(f),
+                "persistent": not is_session_file(f),
             },
         )
         return "tmux", tmux_pane
@@ -902,6 +1034,7 @@ def _register_watch_pane(session_id: str, agy_pid: int | None) -> tuple[str, str
     if kitty_win and not (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT")):
         listen = _discover_kitty_socket()
         if listen:
+            f = todo_file_for(session_id)
             save_json(
                 pstate,
                 {
@@ -909,6 +1042,8 @@ def _register_watch_pane(session_id: str, agy_pid: int | None) -> tuple[str, str
                     "target": kitty_win,
                     "kitty_listen_on": listen,
                     "agy_pid": agy_pid,
+                    "file": str(f),
+                    "persistent": not is_session_file(f),
                 },
             )
             return "kitty", kitty_win
@@ -951,6 +1086,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGHUP, on_exit)
 
     scroll = 0
+    show_later = False
+    active_path = path
     last_mtime: float | None = -1.0
     last_raw = ""
     last_size = (0, 0)
@@ -988,7 +1125,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 now = time.monotonic()
                 if now - last_probe >= 1.0:
                     last_probe = now
-                    found = _find_agy_pid_for_session(session_id)
+                    pfile = path if not is_session_file(path) else None
+                    found = _find_agy_pid_for_session(session_id, persistent_file=pfile)
                     if found is not None:
                         parent_pid = found
                         wait_for_session = False
@@ -998,8 +1136,30 @@ def cmd_watch(args: argparse.Namespace) -> int:
             elif parent_pid is not None and not pid_alive(parent_pid):
                 break
 
+            # If /new transferred this live pane to a newer conversation in the same agy
+            # process, follow the new session_id in place without closing or reopening.
+            if session_id and not pane_state_path(session_id).exists() and PANE_DIR.exists():
+                for pf in PANE_DIR.glob("*.json"):
+                    pinfo = load_json(pf)
+                    if not pinfo:
+                        continue
+                    if (parent_pid is not None and pinfo.get("agy_pid") == parent_pid) or (
+                        my_target and str(pinfo.get("target") or "") == my_target
+                    ):
+                        session_id = pf.stem
+                        break
+
+            cur_path = path
+            if session_id and link_path(session_id).exists():
+                cur_path = todo_file_for(session_id)
+            if cur_path != active_path:
+                active_path = cur_path
+                last_mtime = -1.0
+                scroll = 0
+                resized = True
+
             try:
-                st = path.stat()
+                st = active_path.stat()
                 mtime: float | None = st.st_mtime
             except OSError:
                 mtime = None
@@ -1013,10 +1173,11 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 if mtime != last_mtime:
                     last_mtime = mtime
                     try:
-                        last_raw = path.read_text(encoding="utf-8", errors="replace") if mtime is not None else ""
+                        last_raw = active_path.read_text(encoding="utf-8", errors="replace") if mtime is not None else ""
                     except OSError:
                         last_raw = ""
-                lines = render_lines(last_raw, cols, rows)
+                label = active_path.name if not is_session_file(active_path) else ""
+                lines = render_lines(last_raw, cols, rows, label=label, show_later=show_later)
                 max_scroll = max(0, len(lines) - rows)
                 scroll = max(0, min(scroll, max_scroll))
                 visible = lines[scroll : scroll + rows]
@@ -1037,7 +1198,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
                         break
                     if data in (b"q", b"Q", b"\x1b", b"\x03"):
                         break
-                    if data in (b"j", b"\x1b[B"):
+                    if data in (b"l", b"L"):
+                        show_later = not show_later
+                        resized = True
+                    elif data in (b"j", b"\x1b[B"):
                         scroll += 1
                         resized = True
                     elif data in (b"k", b"\x1b[A"):
@@ -1090,6 +1254,64 @@ def _inject_system(text: str) -> dict[str, Any]:
     }
 
 
+def _adopt_or_clean_sibling_panes(conv_id: str, agy_pid: int | None, st: dict[str, Any]) -> None:
+    """When a new conversation starts in an agy process that already has a live todo pane:
+    - if that pane watches a persistent file (e.g. td.md), carry it over to conv_id;
+    - if it watches an older session-local file, close the stale pane."""
+    if agy_pid is None or not PANE_DIR.exists():
+        return
+    for pfile in list(PANE_DIR.glob("*.json")):
+        old_sid = pfile.stem
+        if old_sid == conv_id:
+            continue
+        info = load_json(pfile)
+        if not info or info.get("agy_pid") != agy_pid:
+            continue
+        if not pane_is_alive(info):
+            pfile.unlink(missing_ok=True)
+            continue
+        raw_file = str(info.get("file") or "").strip()
+        old_file = Path(raw_file).expanduser() if raw_file else todo_file_for(old_sid)
+        is_persistent = bool(info.get("persistent")) or not is_session_file(old_file)
+        if is_persistent:
+            if not link_path(conv_id).exists():
+                write_link(conv_id, old_file)
+            # Transfer the live pane in place (no close/reopen flicker).
+            if not st.get("closed_by_user"):
+                new_file = todo_file_for(conv_id)
+                info["file"] = str(new_file)
+                info["persistent"] = not is_session_file(new_file)
+                save_json(pane_state_path(conv_id), info)
+                pfile.unlink(missing_ok=True)
+                st["shown"] = True
+            else:
+                close_pane(old_sid)
+        else:
+            close_pane(old_sid)
+
+
+def _apply_env_todo(conv_id: str, agy_pid: int | None) -> None:
+    """Bind conv_id from TODO_FILE (used by /gemini handover or explicit launch)."""
+    if link_path(conv_id).exists():
+        return
+    env_todo = os.environ.get("TODO_FILE", "").strip()
+    if not env_todo and agy_pid is not None:
+        env_todo = read_proc_env(agy_pid).get("TODO_FILE", "").strip()
+    if not env_todo:
+        return
+    target = Path(env_todo).expanduser().resolve(strict=False)
+    if not is_session_file(target):
+        write_link(conv_id, target)
+        return
+    # Handed-over session-local list: bind once to the first conversation in this process.
+    marker = STATE_DIR / f".handoff-{agy_pid or 'env'}.json"
+    info = load_json(marker)
+    if info and info.get("conv_id") and info.get("conv_id") != conv_id:
+        return
+    save_json(marker, {"conv_id": conv_id, "file": str(target)})
+    write_link(conv_id, target)
+
+
 def handle_hook(payload: dict[str, Any]) -> dict[str, Any]:
     conv_id = str(payload.get("conversationId") or "").strip()
     root_id = str(payload.get("rootConversationId") or "").strip()
@@ -1100,21 +1322,21 @@ def handle_hook(payload: dict[str, Any]) -> dict[str, Any]:
         return {}
 
     event = str(payload.get("hookEventName") or "")
-    f = todo_file_for(conv_id)
     state_file = hook_state_path(conv_id)
     st = load_json(state_file)
 
     if event == "PostToolUse":
+        f = todo_file_for(conv_id)
         tc = payload.get("toolCall") or {}
         tc_args = tc.get("args") or {}
         path_arg = str(tc_args.get("Path") or tc_args.get("path") or tc_args.get("TargetFile") or "")
         if not path_arg:
             return {}
         try:
-            if Path(path_arg).expanduser().resolve() != f.resolve():
+            if Path(path_arg).expanduser().resolve(strict=False) != f.resolve(strict=False):
                 return {}
         except OSError:
-            if not path_arg.endswith(f"/{conv_id}.md"):
+            if not path_arg.endswith(f"/{f.name}"):
                 return {}
         if f.exists() and f.read_text(encoding="utf-8", errors="replace").strip():
             mtime = f.stat().st_mtime
@@ -1131,6 +1353,16 @@ def handle_hook(payload: dict[str, Any]) -> dict[str, Any]:
     if int(payload.get("invocationNum") or 0) != 0:
         return {}
 
+    agy_pid = find_agy_pid()
+    _adopt_or_clean_sibling_panes(conv_id, agy_pid, st)
+    _apply_env_todo(conv_id, agy_pid)
+
+    f = todo_file_for(conv_id)
+    pinned = is_pinned_session(conv_id)
+    fmt = PERSISTENT_FORMAT if pinned else FORMAT
+    cwd_raw = str(payload.get("cwd") or "").strip()
+    base_dir = Path(cwd_raw).expanduser() if cwd_raw else Path.cwd()
+
     user_input = str(payload.get("lastUserInput") or "")
     m = TODO_CMD_RE.match(user_input)
     if m:
@@ -1140,6 +1372,54 @@ def handle_hook(payload: dict[str, Any]) -> dict[str, Any]:
             st["closed_by_user"] = True
             save_json(state_file, st)
             return _quiet_terminate("todo pane closed")
+
+        if arg.lower() == "later":
+            if not f.exists():
+                return _quiet_terminate("todo: no list yet")
+            before = f.read_text(encoding="utf-8", errors="replace")
+            lines = before.splitlines()
+            has_hide = any(HIDE_LATER_RE.match(ln.strip()) for ln in lines)
+            if has_hide:
+                new_lines = [ln for ln in lines if not HIDE_LATER_RE.match(ln.strip())]
+                while new_lines and not new_lines[0].strip():
+                    new_lines.pop(0)
+                f.write_text("\n".join(new_lines) + ("\n" if new_lines else ""), encoding="utf-8")
+                return _quiet_terminate("todo: showing Later")
+            f.write_text("hide: later\n\n" + before.lstrip("\n"), encoding="utf-8")
+            return _quiet_terminate("todo: hiding Later")
+
+        pin_cmd = parse_pin_command(arg, base_dir)
+        if pin_cmd is not None:
+            action, target, rest = pin_cmd
+            if action == "unpin":
+                write_link(conv_id, None)
+                f = todo_file_for(conv_id)
+                st["told_mtime"] = None
+                st["rules_sent"] = False
+                if pane_state_path(conv_id).exists():
+                    open_pane(conv_id, agy_pid)
+                save_json(state_file, st)
+                if not rest:
+                    return _quiet_terminate("todo: switched to session list")
+                arg = rest
+                pinned = False
+                fmt = FORMAT
+            else:
+                assert target is not None
+                write_link(conv_id, target)
+                f = target
+                pinned = is_pinned_session(conv_id)
+                fmt = PERSISTENT_FORMAT if pinned else FORMAT
+                st["closed_by_user"] = False
+                st["told_mtime"] = None
+                st["rules_sent"] = False
+                open_pane(conv_id, agy_pid)
+                st["shown"] = True
+                save_json(state_file, st)
+                has = f.exists() and f.read_text(encoding="utf-8", errors="replace").strip() != ""
+                if has and not rest:
+                    return _quiet_terminate(f"todo: pinned to {f.name}")
+                arg = rest
 
         has = f.exists() and f.read_text(encoding="utf-8", errors="replace").strip() != ""
         words = [w for w in re.split(r"[\s,]+", arg) if w and not TICK_NOISE_RE.match(w)]
@@ -1159,17 +1439,18 @@ def handle_hook(payload: dict[str, Any]) -> dict[str, Any]:
 
         TODO_DIR.mkdir(parents=True, exist_ok=True)
         st["closed_by_user"] = False
-        open_pane(conv_id)
+        open_pane(conv_id, agy_pid)
         st["shown"] = True
         save_json(state_file, st)
         if has and not arg:
-            return _quiet_terminate("todo pane open")
+            return _quiet_terminate(f"todo pane open ({f.name})" if pinned else "todo pane open")
 
+        list_desc = f"the persistent todo list in {f}" if pinned else f"this session's todo list in {f}"
         ask = (
-            f"She typed /todo{f' {arg}' if arg else ''}: {'rewrite' if has else 'write'} this session's todo list in {f}"
+            f"She typed /todo{f' {arg}' if arg else ''}: {'update' if (has and pinned) else ('rewrite' if has else 'write')} {list_desc}"
             + (f", for: {arg}. " if arg else ", from what this session is for and what is left of it. ")
-            + ("Keep the steps already done and their ids. " if has else "")
-            + FORMAT
+            + ("Keep existing steps, done steps, and their ids. " if has else "")
+            + fmt
             + " Then say in one line that it is up; do not repeat the list in the reply."
         )
         st["rules_sent"] = True
@@ -1178,14 +1459,16 @@ def handle_hook(payload: dict[str, Any]) -> dict[str, Any]:
 
     # Regular user prompt: if a todo file exists for this conversation, keep agy in sync.
     if not f.exists():
+        save_json(state_file, st)
         return {}
     raw = f.read_text(encoding="utf-8", errors="replace")
     if not raw.strip():
+        save_json(state_file, st)
         return {}
 
     mtime = f.stat().st_mtime
     if not st.get("closed_by_user"):
-        open_pane(conv_id)
+        open_pane(conv_id, agy_pid)
         st["shown"] = True
 
     pending_notes: list[str] = list(st.get("pending_notes") or [])
@@ -1193,7 +1476,7 @@ def handle_hook(payload: dict[str, Any]) -> dict[str, Any]:
         save_json(state_file, st)
         return {}
 
-    rules = "Keep it current." if st.get("rules_sent") else FORMAT
+    rules = "Keep it current." if st.get("rules_sent") else fmt
     st["told_mtime"] = mtime
     st["rules_sent"] = True
     st["pending_notes"] = []
@@ -1212,7 +1495,12 @@ def handle_hook(payload: dict[str, Any]) -> dict[str, Any]:
         body = f"open steps: {'; '.join(open_steps[:15])}{more}"
 
     prefix = ("\n".join(pending_notes) + "\n") if pending_notes else ""
-    block = f"{prefix}This session's todo list as it stands now ({f}), the one she sees in the side pane:\n{body}\n{rules}"
+    header = (
+        f"This session is pinned to persistent todo list ({f}), the one she sees in the side pane:"
+        if pinned
+        else f"This session's todo list as it stands now ({f}), the one she sees in the side pane:"
+    )
+    block = f"{prefix}{header}\n{body}\n{rules}"
     return _inject_system(block)
 
 
@@ -1232,6 +1520,13 @@ def main() -> int:
     pc = sub.add_parser("close")
     pc.add_argument("--session", required=True)
 
+    pl = sub.add_parser("link")
+    pl.add_argument("--session", required=True)
+    pl.add_argument("target")
+
+    pr = sub.add_parser("resolve")
+    pr.add_argument("--session", required=True)
+
     pt = sub.add_parser("tick")
     pt.add_argument("--file", required=True)
     pt.add_argument("words", nargs="+")
@@ -1249,6 +1544,26 @@ def main() -> int:
         return 0
     if args.cmd == "close":
         close_pane(args.session)
+        return 0
+    if args.cmd == "link":
+        raw_t = args.target.strip()
+        low = raw_t.lower()
+        if low in ("local", "unpin", "session"):
+            write_link(args.session, None)
+        elif low in ("daily", "td"):
+            write_link(args.session, DAILY_TODO)
+        else:
+            write_link(args.session, Path(raw_t).expanduser().resolve(strict=False))
+        print(str(todo_file_for(args.session)))
+        return 0
+    if args.cmd == "resolve":
+        exists, linked = read_link(args.session)
+        if linked is not None:
+            print(str(linked))
+        else:
+            f = TODO_DIR / f"{args.session}.md"
+            if f.exists() and f.read_text(encoding="utf-8", errors="replace").strip():
+                print(str(f))
         return 0
     if args.cmd == "tick":
         path = Path(args.file)

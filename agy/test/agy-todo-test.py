@@ -122,17 +122,45 @@ class CoreLogicTests(unittest.TestCase):
         self.assertIn("✓ 9 done · T1-T9", folded_joined)
         self.assertIn("Open step", folded_joined)
 
+    def test_hide_later_and_label_header(self):
+        raw = "\n".join([
+            "hide: later",
+            "## Tomorrow",
+            "- [ ] T13 you: Go to Target",
+            "## Later",
+            "- [ ] T2 you: Make campaign levels",
+        ])
+        hidden_lines = [strip_ansi(l) for l in M.render_lines(raw, cols=46, rows=20, label="td.md")]
+        hidden_joined = "\n".join(hidden_lines)
+        self.assertIn("TODO · td.md", hidden_joined)
+        self.assertIn("Go to Target", hidden_joined)
+        self.assertNotIn("Make campaign levels", hidden_joined)
+        self.assertNotIn("Later", hidden_joined)
+        for l in hidden_lines:
+            self.assertEqual(M.display_width(l), 46)
+
+        shown_joined = "\n".join(strip_ansi(l) for l in M.render_lines(raw, cols=46, rows=20, label="td.md", show_later=True))
+        self.assertIn("Make campaign levels", shown_joined)
+        # Very long label truncates cleanly to exact column width.
+        long_lbl = [strip_ansi(l) for l in M.render_lines(raw, cols=30, rows=20, label="very-long-persistent-todo-name.md")]
+        for l in long_lbl:
+            self.assertEqual(M.display_width(l), 30)
+        self.assertIn("…", long_lbl[0])
+
 
 class HookTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="agy-todo-test-"))
-        self.orig_dirs = (M.TODO_DIR, M.STATE_DIR, M.PANE_DIR)
+        self.orig_dirs = (M.TODO_DIR, M.STATE_DIR, M.PANE_DIR, M.LINK_DIR, M.DAILY_TODO)
         M.TODO_DIR = self.tmp
         M.STATE_DIR = self.tmp / ".state"
         M.PANE_DIR = self.tmp / ".panes"
+        M.LINK_DIR = self.tmp / ".links"
+        M.DAILY_TODO = self.tmp / "external" / "td.md"
+        M.DAILY_TODO.parent.mkdir(parents=True, exist_ok=True)
 
     def tearDown(self):
-        M.TODO_DIR, M.STATE_DIR, M.PANE_DIR = self.orig_dirs
+        M.TODO_DIR, M.STATE_DIR, M.PANE_DIR, M.LINK_DIR, M.DAILY_TODO = self.orig_dirs
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_preinvocation_commands_and_sync(self):
@@ -202,6 +230,170 @@ class HookTests(unittest.TestCase):
             "lastUserInput": "/todo off",
         })
         self.assertEqual(r_sub, {})
+
+    def test_pin_daily_at_path_later_and_handover(self):
+        self.assertNotEqual(M.FORMAT, M.PERSISTENT_FORMAT)
+        M.DAILY_TODO.write_text("## Tomorrow\n- [ ] T13 you: Go to Target\n\n## Later\n- [ ] T2 you: Shelved\n")
+
+        cid = "conv-pin-1"
+        # /todo daily pins td.md and terminates quietly when file already has content
+        r_pin = M.handle_hook({
+            "conversationId": cid,
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "lastUserInput": "/todo daily",
+        })
+        self.assertEqual(r_pin["terminationBehavior"], "terminate")
+        self.assertEqual(r_pin["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"], "todo: pinned to td.md")
+        self.assertEqual(M.todo_file_for(cid), M.DAILY_TODO.resolve())
+
+        # Regular prompt injects persistent header & PERSISTENT_FORMAT
+        r_sync = M.handle_hook({
+            "conversationId": cid,
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "lastUserInput": "what is left?",
+        })
+        sync_msg = r_sync["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("pinned to persistent todo list", sync_msg)
+        self.assertIn("never wipe unrelated tasks", sync_msg)
+        self.assertIn("Go to Target", sync_msg)
+
+        # /todo later toggles hide: later on and off
+        r_hide = M.handle_hook({
+            "conversationId": cid,
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "lastUserInput": "/todo later",
+        })
+        self.assertEqual(r_hide["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"], "todo: hiding Later")
+        self.assertTrue(M.DAILY_TODO.read_text().startswith("hide: later"))
+
+        r_show = M.handle_hook({
+            "conversationId": cid,
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "lastUserInput": "/todo later",
+        })
+        self.assertEqual(r_show["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"], "todo: showing Later")
+        self.assertFalse(M.DAILY_TODO.read_text().startswith("hide: later"))
+
+        # /todo 13 ticks td.md directly
+        r_tick = M.handle_hook({
+            "conversationId": cid,
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "lastUserInput": "/todo 13",
+        })
+        self.assertEqual(r_tick["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"], "T13 done")
+        self.assertIn("- [x] T13 you: Go to Target", M.DAILY_TODO.read_text())
+
+        # /todo local detaches back to session-local file
+        r_local = M.handle_hook({
+            "conversationId": cid,
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "lastUserInput": "/todo local",
+        })
+        self.assertEqual(r_local["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"], "todo: switched to session list")
+        self.assertEqual(M.todo_file_for(cid), self.tmp / f"{cid}.md")
+
+        # TODO_FILE handover: persistent file carries across multiple conversations;
+        # session-local file binds only to the first conversation in the process.
+        orig_env = os.environ.get("TODO_FILE")
+        try:
+            os.environ["TODO_FILE"] = str(M.DAILY_TODO)
+            r_h1 = M.handle_hook({
+                "conversationId": "conv-env-1",
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "lastUserInput": "carry on",
+            })
+            self.assertIn("Go to Target", r_h1["injectSteps"][0]["systemMessage"]["systemMessage"])
+            self.assertEqual(M.todo_file_for("conv-env-1"), M.DAILY_TODO.resolve())
+
+            sess_src = self.tmp / "old-claude-sid.md"
+            sess_src.write_text("- [ ] T1 Finish deploy\n")
+            os.environ["TODO_FILE"] = str(sess_src)
+            M.handle_hook({
+                "conversationId": "conv-sess-1",
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "lastUserInput": "carry on",
+            })
+            self.assertEqual(M.todo_file_for("conv-sess-1"), sess_src.resolve())
+            M.handle_hook({
+                "conversationId": "conv-sess-2",
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "lastUserInput": "fresh task",
+            })
+            self.assertEqual(M.todo_file_for("conv-sess-2"), self.tmp / "conv-sess-2.md")
+        finally:
+            if orig_env is None:
+                os.environ.pop("TODO_FILE", None)
+            else:
+                os.environ["TODO_FILE"] = orig_env
+
+        # /todo daily standup prep is normal prose, NOT a pin command
+        self.assertIsNone(M.parse_pin_command("daily standup prep", self.tmp))
+        self.assertEqual(M.parse_pin_command("@notes/plan.md fix bug", self.tmp), ("pin", (self.tmp / "notes/plan.md").resolve(), "fix bug"))
+
+    def test_sibling_pane_adoption_on_new_conversation(self):
+        M.DAILY_TODO.write_text("## Tomorrow\n- [ ] T13 you: Go to Target\n")
+        fake_pid = 999999
+        orig_find = M.find_agy_pid
+        orig_alive = M.pane_is_alive
+        closed_sids: list[str] = []
+        orig_close = M.close_pane
+        try:
+            M.find_agy_pid = lambda: fake_pid
+            M.pane_is_alive = lambda info: True
+            M.close_pane = lambda sid: (closed_sids.append(sid), M.pane_state_path(sid).unlink(missing_ok=True), True)[2]
+
+            # 1. Persistent sibling pane transfers in place without closing.
+            M.save_json(M.pane_state_path("old-daily"), {
+                "backend": "kitty",
+                "target": "99",
+                "agy_pid": fake_pid,
+                "file": str(M.DAILY_TODO),
+                "persistent": True,
+            })
+            r = M.handle_hook({
+                "conversationId": "new-daily",
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "lastUserInput": "hello",
+            })
+            self.assertEqual(closed_sids, [])
+            self.assertFalse(M.pane_state_path("old-daily").exists())
+            self.assertTrue(M.pane_state_path("new-daily").exists())
+            self.assertEqual(M.todo_file_for("new-daily"), M.DAILY_TODO.resolve())
+            self.assertIn("Go to Target", r["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            # 2. Stale non-persistent session pane is closed automatically.
+            M.pane_state_path("new-daily").unlink(missing_ok=True)
+            stale_file = self.tmp / "old-coding.md"
+            stale_file.write_text("- [ ] T1 Old bug\n")
+            M.save_json(M.pane_state_path("old-coding"), {
+                "backend": "kitty",
+                "target": "100",
+                "agy_pid": fake_pid,
+                "file": str(stale_file),
+                "persistent": False,
+            })
+            r2 = M.handle_hook({
+                "conversationId": "new-fresh",
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "lastUserInput": "brand new chat",
+            })
+            self.assertEqual(closed_sids, ["old-coding"])
+            self.assertEqual(r2, {})
+        finally:
+            M.find_agy_pid = orig_find
+            M.pane_is_alive = orig_alive
+            M.close_pane = orig_close
 
     def test_bash_wrapper_fast_paths(self):
         # invocationNum: 1 returns {} immediately
