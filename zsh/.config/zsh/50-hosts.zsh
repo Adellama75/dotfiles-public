@@ -26,6 +26,21 @@ for _h in $SSH_HOSTS; do
 done
 unset _h
 
+# Bare `cumin` lands in the same folder there as you are in here (~/dev/foo -> ~/dev/foo), or where a
+# plain login starts if cumin doesn't have it. `cumin <cmd>` and `cd cumin` are unchanged. (Termux redefines
+# it in 66-cumin-hop.)
+if (( $+functions[cumin] )); then
+  cumin() {
+    if (( $# )); then
+      if [[ -t 0 && -t 1 ]]; then command ssh -t cumin "$@"; else command ssh cumin "$@"; fi
+    elif [[ -t 0 && -t 1 && $PWD == $HOME/* ]]; then
+      ssh -t cumin "cd ~/${(q)PWD#$HOME/} 2>/dev/null; exec \"\$SHELL\" -l"
+    else
+      ssh cumin
+    fi
+  }
+fi
+
 # doe with no arguments: through D:\cc\tools\ptyrelay.py on doe instead of sshd's console layer, which drops
 # dim text (Windows 10 conhost). ssh -T + a raw terminal; the last word picks the shell there:
 # ada-pwsh (default) or ada-bash, both with q/l/la/ll/cl/ts. One-off switch: `DOE_SHELL=ada-bash doe`.
